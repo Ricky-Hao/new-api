@@ -14,7 +14,8 @@
       "patch": "patches/response-interrupt/changes.patch",
       "paths": [
         "controller/responses_websocket_test.go",
-        "relay/responses_websocket.go"
+        "relay/responses_websocket.go",
+        "relay/responses_websocket_test.go"
       ],
       "tests": "patches/response-interrupt/tests.json"
     }
