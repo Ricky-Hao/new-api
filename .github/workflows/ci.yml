@@ -90,6 +90,7 @@ jobs:
             .work/application/go.sum
             .work/application/relaykit/go.sum
             .work/application/tokenkit/go.sum
+            .work/application/pluginkit/go.sum
 
       - name: Create frontend embed placeholder
         working-directory: .work/application
@@ -109,6 +110,10 @@ jobs:
         working-directory: .work/application/tokenkit
         run: go vet ./...
 
+      - name: Vet pluginkit independently
+        working-directory: .work/application/pluginkit
+        run: go vet ./...
+
       - name: Build root module
         working-directory: .work/application
         run: go build ./...
@@ -121,7 +126,11 @@ jobs:
         working-directory: .work/application/tokenkit
         run: go build ./...
 
-      - name: Test root, relaykit, and tokenkit modules
+      - name: Build pluginkit independently
+        working-directory: .work/application/pluginkit
+        run: go build ./...
+
+      - name: Test root, relaykit, tokenkit, and pluginkit modules
         working-directory: .work/application
         env:
           GOFLAGS: -timeout=20m

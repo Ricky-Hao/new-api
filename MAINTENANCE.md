@@ -136,7 +136,7 @@ python3 tools/patchset.py verify --target .work/application
 GOWORK=off GOFLAGS=-timeout=20m python3 tools/patchset.py test --target .work/application
 ```
 
-准备好依赖和 `web/dist` 后，三个模块分别运行 `GOWORK=off go vet ./...`、`GOWORK=off go build ./...`；应用根运行 `GOWORK=off GOFLAGS=-timeout=20m make test`，`web/` 运行 `bun check -b`、`bun run test`、`bun run build`。所有路径均相对生成应用，根维护仓没有 `go.mod` 或 `web/`。资源有限时按阶段串行。
+从生成应用根及 `relaykit/`、`tokenkit/`、`pluginkit/` 分别运行 `GOWORK=off go vet ./...` 和 `GOWORK=off go build ./...`。应用根运行 `GOWORK=off GOFLAGS=-timeout=20m make test`，由上游小写 `makefile` 执行四个模块的测试。有真实 `web/dist` 时，还可在应用根运行 `GOWORK=off GOFLAGS=-timeout=20m go test ./...`，把嵌入前端的主包一并检查。前端从应用的 `web/` 运行 `bun install --frozen-lockfile`、`bun check -b`、`bun run test` 和 `bun run build`。资源有限时按阶段串行。
 
 独立重建须在另一维护 clone 从同一维护 SHA 运行 `branch`，核对 base/branch/commit/tree；同一仓库不能同时检出同一个应用分支。临时研究 checkout 可继续用 `generate --target .work/replay` 验证原始完整 check/apply 路径。
 

@@ -327,10 +327,10 @@ index 7155bd0b90a998096e918a11c0294f6e24008aa0..00034d8de7bd0e8b01b4e52cb44302fa
  	for _, tc := range []struct {
  		name, upstream, wantType, wantMessage string
 diff --git a/relay/responses_websocket.go b/relay/responses_websocket.go
-index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a8745646b 100644
+index acd8e5b0f8dd1d38ba65ceb7063b8531274f429f..fb7b4387553044e014ca89f99b39cc6fc4968c74 100644
 --- a/relay/responses_websocket.go
 +++ b/relay/responses_websocket.go
-@@ -41,11 +41,12 @@ const responsesWSWriteTimeout = 30 * time.Second
+@@ -44,11 +44,12 @@ const responsesWSWriteTimeout = 30 * time.Second
  type ResponsesWSRequestRunner func(*http.Request, string, func(*gin.Context) *types.NewAPIError) *types.NewAPIError
  
  type responsesWSCreateEvent struct {
@@ -348,7 +348,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  }
  
  type responsesWSCreateRequest struct {
-@@ -70,7 +71,7 @@ type responsesWSMessage struct {
+@@ -74,7 +75,7 @@ type responsesWSMessage struct {
  	err  error
  }
  
@@ -357,7 +357,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  // envelope the read loop already parsed.
  type responsesWSControl struct {
  	body              []byte
-@@ -107,13 +108,15 @@ type responsesWSSession struct {
+@@ -111,13 +112,15 @@ type responsesWSSession struct {
  	unregister    func()
  	stateMu       sync.Mutex
  	current       *responsesWSCallState
@@ -374,7 +374,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  	lockedModel     string
  	lockedChannelID int
  	lockedGroup     string
-@@ -126,7 +129,8 @@ type responsesWSSession struct {
+@@ -130,7 +133,8 @@ type responsesWSSession struct {
  func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
  	ctx, cancel := context.WithCancel(c.Request.Context())
  	s := &responsesWSSession{ctx: ctx, cancel: cancel, client: client, runner: runner,
@@ -384,7 +384,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  	if s.requestID == "" {
  		s.requestID = common.NewRequestId()
  	}
-@@ -154,10 +158,13 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
+@@ -158,10 +162,13 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
  			continue
  		}
  		if eventType != responsesWSEventTypeResponseCreate {
@@ -400,10 +400,10 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(fmt.Errorf("unsupported websocket event %q", eventType)))
  				continue
  			}
-@@ -385,6 +392,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
- 	var pendingControl []byte
+@@ -451,6 +458,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  	var sentControl []byte
- 	var responseID string
+ 	// cancelled is set once the response.cancel of a stop went upstream.
+ 	cancelled := false
 +	defer func() {
 +		if responseID != "" {
 +			s.stateMu.Lock()
@@ -414,7 +414,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  	for {
  		select {
  		case incoming := <-state.inbox:
-@@ -398,26 +412,31 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+@@ -465,26 +479,31 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  			info.SetFirstResponseTime()
  			var event struct {
  				dto.ResponsesStreamResponse
@@ -453,15 +453,15 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  						continue
  					}
  					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl)
-@@ -441,7 +460,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+@@ -515,7 +534,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  						}
  						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
  						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 -						s.lastResponseID = responseID
- 						state.terminal = &incoming
+ 						state.terminal = terminalOf(incoming)
  						if ambiguous {
  							state.closeCode = websocket.CloseInternalServerErr
-@@ -461,22 +479,25 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+@@ -535,22 +553,25 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  					return rejected
  				}
  				if strings.HasPrefix(event.Type, "response.") {
@@ -490,10 +490,10 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
 -					s.lastResponseID = event.Response.ID
 -				}
  				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
- 				state.terminal = &incoming
+ 				state.terminal = terminalOf(incoming)
  				ConsumeResponsesQuota(c, info, accumulator.Finish())
-@@ -486,7 +507,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
- 				s.shutdown(websocket.CloseInternalServerErr, "")
+@@ -565,7 +586,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+ 				}
  			}
  			if accepted && pendingControl != nil {
 -				if err := s.writeTarget(websocket.TextMessage, pendingControl); err != nil {
@@ -501,7 +501,16 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  					s.shutdown(websocket.CloseInternalServerErr, "")
  				}
  				sentControl = pendingControl
-@@ -501,7 +522,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+@@ -583,7 +604,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+ 					cancel["stream_id"] = create.StreamID
+ 				}
+ 				body, _ := common.Marshal(cancel)
+-				if err := s.writeTarget(websocket.TextMessage, body); err != nil {
++				if err := s.writeControl(body); err != nil {
+ 					s.shutdown(websocket.CloseInternalServerErr, "")
+ 				}
+ 				sentControl = body
+@@ -601,7 +622,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  				pendingControl = control.body
  				continue
  			}
@@ -510,7 +519,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  				s.shutdown(websocket.CloseInternalServerErr, "")
  			}
  			sentControl = control.body
-@@ -518,7 +539,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+@@ -619,7 +640,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
  	}
  }
  
@@ -519,7 +528,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  // available IDs first; uncorrelated control/server errors require a bounded
  // connection close because continuing could leave the generation stuck forever.
  func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, responseID string, control []byte) (terminal, ambiguous, controlError bool) {
-@@ -535,7 +556,9 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
+@@ -636,7 +657,9 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
  		if event.ResponseID != "" && event.ResponseID == pending.ResponseID && event.ResponseID != responseID {
  			return false, false, true
  		}
@@ -530,7 +539,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  			switch event.Error.Code {
  			case "response_not_found", "response_not_active", "response_already_completed":
  				return false, false, true
-@@ -663,6 +686,16 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
+@@ -813,6 +836,16 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
  				s.shutdown(code, "upstream connection closed")
  				return
  			}
@@ -547,7 +556,7 @@ index 153a65fe7cd4f30ffed69cfb5f9d146d5d2b5ead..d4edc602dff0ab155e44d371cd588b4a
  			if writeErr := s.writeClient(kind, body); writeErr != nil {
  				s.shutdown(websocket.CloseInternalServerErr, "")
  				return
-@@ -718,6 +751,28 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
+@@ -868,6 +901,28 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
  	return target.WriteMessage(kind, message)
  }
  
