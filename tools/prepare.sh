@@ -12,7 +12,7 @@ for cache in "${GOCACHE:-}" "${GOMODCACHE:-}" "${BUN_INSTALL_CACHE_DIR:-}"; do
   fi
 done
 
-for module in . relaykit tokenkit; do
+for module in . relaykit tokenkit pluginkit; do
   (cd "$application/$module" && GOWORK=off go mod download)
 done
 

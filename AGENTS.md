@@ -27,7 +27,7 @@ DO NOT send optional commentary
 
 优先使用已有工具与项目能力。应用源码修改必须回写所属 patch，并按 MAINTENANCE 中相邻 tree 的办法导出，避免混入前后组改动。清单变化后在干净目标完整 check/apply 并生成应用分支，再核验来源、提交和净差异，运行受影响真实测试。应用分支不得成为脱离补丁的另一份业务事实来源。
 
-维护工具使用 Python 标准库；变更运行 `python3 -m unittest discover -s tools -p 'test_*.py' -v`。保留错误 base/脏目标拒绝、传递依赖与清单顺序、完整预检和后序失败不落地前序修改的合同。不得通过自动 reset/clean 丢弃已有工作。应用三个 Go 模块分别 `GOWORK=off` vet/build/test；前端使用 Bun，检查从生成目录执行。遵循应用自己的额外必跑项，低影响维护文本修改不重复昂贵业务验证。
+维护工具使用 Python 标准库。变更运行 `python3 -m unittest discover -s tools -p 'test_*.py' -v`。保留错误 base/脏目标拒绝、传递依赖与清单顺序、完整预检和后序失败不落地前序修改的合同。不得通过自动 reset/clean 丢弃已有工作。应用的根模块、`relaykit`、`tokenkit`、`pluginkit` 分别用 `GOWORK=off` 验证 vet/build/test。前端使用 Bun，检查从生成目录执行。遵循应用自己的额外必跑项，低影响维护文本修改不重复昂贵业务验证。
 
 根开发环境只准备项目依赖与必要 SSH 能力，不安装或改写 coding agent、执行器或全局 Git 身份。根 Docker build context 只构建开发工具链，应用镜像使用生成 checkout 的原 Dockerfile 和 .dockerignore。
 

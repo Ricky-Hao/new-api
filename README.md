@@ -15,7 +15,7 @@ tools/                         Python 标准库维护工具和准备入口
 
 ## 新 clone 和开发
 
-从 `main` clone 本仓后，使用根 `.devcontainer/devcontainer.json` 打开开发容器。容器提供项目所需 Go、Bun、Node、Python、Git 和 SSH 客户端；`post-create.sh` 调用下面的稳定入口，生成源码、下载三个 Go 模块依赖、按锁文件安装前端依赖并构建真实嵌入资源：
+从 `main` clone 本仓后，使用根 `.devcontainer/devcontainer.json` 打开开发容器。容器提供项目所需 Go、Bun、Node、Python、Git 和 SSH 客户端。`post-create.sh` 调用下面的入口，生成源码、下载四个 Go 模块的依赖、按锁文件安装前端依赖并构建嵌入资源。
 
 ```bash
 bash tools/prepare.sh
@@ -45,7 +45,7 @@ GOWORK=off GOFLAGS=-timeout=20m python3 tools/patchset.py test --target .work/ap
 
 ## CI 与镜像
 
-目标 `main` 的 PR 运行维护工具测试、完整应用分支生成、三个 Go 模块的 vet/build/test，以及前端 typecheck/test。各 job 从同一维护 SHA 和 base 生成真实应用分支，并比较 branch、commit 和 tree。PR 清单和补丁修改会实际参与这些检查。应用分支中的上游 workflow 原文归档到 `.github/upstream-workflows/`，活动 CI 只由维护 `main` 管理。
+目标 `main` 的 PR 运行维护工具测试、完整应用分支生成、四个 Go 模块的 vet/build/test，以及前端 typecheck/test。各 job 从同一维护 SHA 和 base 生成真实应用分支，并比较 branch、commit 和 tree。PR 清单和补丁修改会实际参与这些检查。应用分支中的上游 workflow 原文归档到 `.github/upstream-workflows/`，活动 CI 只由维护 `main` 管理。
 
 只有 PR **实际合并到 main** 的 `pull_request_target: closed` 事件会在检查通过后发布，使用事件中的真实 `merge_commit_sha`。没有直接 push、tag 或手动发布入口。镜像从生成应用的原始 Dockerfile 构建 `linux/amd64`，一次 build/load，经真实 `/api/status` 就绪校验后才登录并推送 GHCR。
 
