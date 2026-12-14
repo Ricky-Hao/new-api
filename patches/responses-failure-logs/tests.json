@@ -1,0 +1,18 @@
+{
+  "checks": [
+    {
+      "name": "Responses SSE and WebSocket failure diagnostics, accounting and attribution",
+      "tier": "focused",
+      "cwd": ".",
+      "requires": ["go.mod", "controller/responses_websocket_test.go", "relay/common/responses_diagnostics.go"],
+      "command": ["go", "test", "./controller", "-run", "^TestResponses(FailureDiagnosticsAtEOF|StreamOutcomesPreserveAccounting|WebSocketInitialUpstreamRejectionRefundsReservation|WebSocketInterruptControlErrorsDoNotHideNewFailures|WebSocketIgnoresLateErrorForPreviousResponse|WebSocketForwardsErrorForOtherResponseWithoutEndingRequest|InterruptedStreamHealth)$", "-count=1", "-v"]
+    },
+    {
+      "name": "Stream lifecycle, protocol facts and log visibility",
+      "tier": "focused",
+      "cwd": ".",
+      "requires": ["relay/channel/openai/relay_responses_billing_test.go", "service/responses_usage_test.go", "model/log_format_test.go", "model/log_other_test.go"],
+      "command": ["go", "test", "./relay/channel/openai", "./service", "./model", "-run", "^Test(OaiResponsesStreamHandlerCompletionLifecycle|ObserveResponsesOutcomeRecordsProtocolFacts|UserConsumeLogHidesStoredStreamConnectionErrors|LogOtherRejectsSensitivePublicFields|LegacyLogOtherVisibilityIsRoleSeparated)$", "-count=1", "-v"]
+    }
+  ]
+}

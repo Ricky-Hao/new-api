@@ -18,6 +18,21 @@
         "relay/responses_websocket_test.go"
       ],
       "tests": "patches/response-interrupt/tests.json"
+    },
+    {
+      "id": "responses-failure-logs",
+      "status": "local",
+      "depends_on": ["response-interrupt"],
+      "patch": "patches/responses-failure-logs/changes.patch",
+      "paths": [
+        "controller/responses_websocket_test.go",
+        "relay/channel/openai/relay_responses.go",
+        "relay/common/responses_diagnostics.go",
+        "relay/common/stream_status.go",
+        "relay/responses_websocket.go",
+        "service/log_info_generate.go"
+      ],
+      "tests": "patches/responses-failure-logs/tests.json"
     }
   ]
 }
