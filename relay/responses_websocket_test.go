@@ -766,7 +766,12 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var event responsesWSErrorEvent
 			require.NoError(t, common.Unmarshal([]byte(tc.payload), &event))
-			terminal, ambiguous, controlError := responsesWSErrorEndsRequest(event, "planner", "active", []byte(tc.control))
+			var control *responsesWSControl
+			if tc.control != "" {
+				control = &responsesWSControl{}
+				require.NoError(t, common.Unmarshal([]byte(tc.control), &control.responsesWSIdentity))
+			}
+			terminal, ambiguous, controlError := responsesWSErrorEndsRequest(event, "planner", "active", control)
 			assert.Equal(t, tc.terminal, terminal)
 			assert.Equal(t, tc.ambiguous, ambiguous)
 			assert.Equal(t, tc.controlError, controlError)
