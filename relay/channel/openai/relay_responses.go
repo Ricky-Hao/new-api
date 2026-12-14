@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -75,12 +76,23 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	prefix := responsesSSEPrefix{accumulator: accumulator}
+	var options []helper.StreamScannerOption
+	if info.ResponsesSSERetry != nil && resp.StatusCode == http.StatusOK && common.RetryTimes > 0 &&
+		resp.Header.Get("X-Codex-Turn-State") == "" && resp.Header.Get("X-Reasoning-Included") == "" {
+		prefix.open = true
+		options = append(options, helper.WithStreamPrefixTimeout(30*time.Second, func() error { return prefix.flush(c) }))
+	}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
 		// 检查当前数据是否包含 completed 状态和 usage 信息
 		var streamResponse dto.ResponsesStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+			if writeErr := prefix.flush(c); writeErr != nil {
+				sr.Stop(writeErr)
+				return
+			}
 			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
 			sr.Error(err)
 			return
@@ -89,7 +101,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		info.ObserveResponsesEvent(c, &streamResponse, common.StringToByteSlice(data), resp.StatusCode, false)
+		if prefix.open && prefix.hold(&streamResponse, data) {
+			return
+		}
+		var writeErr error
+		if prefix.open {
+			writeErr = prefix.flush(c)
+		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+		if writeErr != nil {
+			sr.Stop(writeErr)
+			return
+		}
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
@@ -98,7 +121,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
 			sr.Done()
 		}
-	})
+	}, options...)
+
+	// All scanner and heartbeat writes have joined. Only a clean end with a
+	// single, explicit failure and no committed events can discard the prefix.
+	if prefix.open && prefix.failure && !info.ResponsesSSERetry.Malformed && prefix.shouldRetry(c, info) {
+		info.ResponsesSSERetry.Retry = true
+		return nil, nil
+	}
+	if err := prefix.flush(c); err != nil {
+		info.StreamStatus.RecordError(err.Error())
+	}
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()

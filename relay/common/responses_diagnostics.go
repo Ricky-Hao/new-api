@@ -61,6 +61,8 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
 	}
 	if httpStatus == http.StatusSwitchingProtocols {
 		failure.Transport = "websocket"
+	} else if info.ResponsesSSERetry != nil {
+		failure.Attempt = info.ResponsesSSERetry.Attempt
 	}
 	failure.readError(raw)
 	// Some providers send both error and response.failed. Bound repeats per attempt.

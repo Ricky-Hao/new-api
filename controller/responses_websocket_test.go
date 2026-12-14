@@ -18,6 +18,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -27,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -276,6 +278,7 @@ func TestResponsesWSRequestRunnerSharesRedisSuccessLimitWithHTTP(t *testing.T) {
 }
 
 type responsesWSBillingTest struct {
+	beforeRelay  func(*gin.Context)
 	httpUpstream http.HandlerFunc
 	httpDone     chan struct{}
 	user         *model.User
@@ -413,6 +416,9 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	engine.POST("/v1/responses", middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
 		defer func() { fixture.httpDone <- struct{}{} }()
 		c.Set(common.RequestIdKey, "responses-http-billing")
+		if fixture.beforeRelay != nil {
+			fixture.beforeRelay(c)
+		}
 		Relay(c, types.RelayFormatOpenAIResponses)
 	})
 	gateway := httptest.NewServer(engine)
@@ -1635,6 +1641,178 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
 	assert.Contains(t, userLogs[0].Other, "stream_status")
 	assert.NotContains(t, userLogs[0].Other, "responses_failures")
 	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
+}
+
+func TestResponsesSSERetry(t *testing.T) {
+	const created = `{"type":"response.created","response":{"id":"old","status":"in_progress","output":[],"usage":null}}`
+	const progress = `{"type":"response.in_progress","response":{"id":"old","status":"in_progress"}}`
+	const unknown = `{"type":"response.failed","response":{"id":"old","status":"failed","output":[],"usage":null,"error":{"code":"opaque_vendor_fault","type":"private-marker","message":"private-marker"}}}`
+	const explicit = `{"type":"response.failed","response":{"status":"failed","error":{"http_status_code":"503"}}}`
+	const success = `{"type":"response.created","response":{"id":"new","status":"in_progress"}}`
+	const delta = `{"type":"response.output_text.delta","delta":"hello"}`
+	const completed = `{"type":"response.completed","response":{"id":"new","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
+	for _, tc := range []struct {
+		name, enable, prefix, failure, decision string
+		requests                                int
+	}{
+		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", 2},
+		{"off", "", created, unknown, "unknown_disabled", 1},
+		{"exhaust", "true", created, unknown, "attempt_budget_exhausted", 4},
+		{"strict", "true", created, unknown, "strict_session", 1},
+		{"pinned", "true", "", explicit, "pinned_channel", 1},
+		{"policy", "true", "", unknown, "status_not_retryable", 1},
+		{"explicit", "false", "", explicit, "retry_status_matched", 2},
+		{"category", "false", "", `{"type":"error","code":"server_error"}`, "retry_status_matched", 2},
+		{"excluded", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":524,"type":"server_error"}}}`, "system_retry_exclusion", 1},
+		{"code-exclusion", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bad_response_body"}}}`, "", 1},
+		{"conflict", "true", "", `{"type":"response.failed","status":504,"response":{"status":"failed","error":{"status":500}}}`, "", 1},
+		{"business", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":500,"code":"invalid_argument"}}}`, "", 1},
+		{"policy-block", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"type":"prompt_blocked"}}}`, "", 1},
+		{"context", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"message":"Maximum context length exceeded"}}}`, "", 1},
+		{"delivered", "true", created + "\n" + delta, explicit, "", 1},
+		{"tool", "true", `{"type":"response.function_call_arguments.delta","delta":"{}"}`, unknown, "", 1},
+		{"reasoning", "true", `{"type":"response.reasoning_text.delta","delta":"thinking"}`, unknown, "", 1},
+		{"image", "true", `{"type":"response.image_generation_call.in_progress"}`, unknown, "", 1},
+		{"terminal-tool", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"function_call","status":"in_progress"}]}}`, "", 1},
+		{"usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`, "", 1},
+		{"vendor-usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"server_tool_use":{"web_search_requests":1}}}}`, "", 1},
+		{"terminal-image", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"image_generation_call","result":"image"}]}}`, "", 1},
+		{"terminal-reasoning", "true", "", `{"type":"response.failed","response":{"status":"failed","reasoning":{"encrypted_content":"sealed"}}}`, "", 1},
+		{"incomplete", "true", created, `{"type":"response.incomplete","response":{"status":"incomplete"}}`, "", 1},
+		{"invalid", "true", "", `{"type":"response.failed"}`, "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", tc.enable)
+			previous, ranges := common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges
+			common.RetryTimes = 3
+			t.Cleanup(func() { common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges = previous, ranges })
+			if tc.name == "policy" {
+				require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("503"))
+			}
+			warnings := captureResponsesWarnings(t)
+			expression, charge := `tier("request", fixed(0.002))`, 1000
+			if tc.name == "terminal-image" {
+				// One completed image on a failed response is still billable.
+				previousPrice := operation_setting.GetToolPrice(dto.BuildInToolImageGeneration)
+				operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, 2)
+				t.Cleanup(func() { operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, previousPrice) })
+				charge += 1000
+			}
+			if tc.name == "recover" || tc.name == "exhaust" {
+				expression = `tier("input", p * 2)`
+				if tc.name == "exhaust" {
+					charge = 0
+				}
+			}
+			fixture := newResponsesWSBillingTest(t, expression, nil)
+			fixture.beforeRelay = func(c *gin.Context) {
+				switch tc.name {
+				case "strict":
+					c.Set("channel_affinity_skip_retry_on_failure", true)
+				case "pinned":
+					service.GetChannelConstraints(c).AddPin(hostdto.ChannelPin{ChannelId: fixture.channel.Id, RetryMode: hostdto.PinRetrySingleAttempt})
+				}
+			}
+			failed := strings.Split(strings.TrimPrefix(tc.prefix+"\n"+tc.failure, "\n"), "\n")
+			succeeded := []string{success, delta, completed}
+			outputReceived := make(chan struct{})
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := failed
+				attempt := attempts.Add(1)
+				if attempt > 1 && tc.name != "exhaust" {
+					events = succeeded
+				}
+				for _, event := range events {
+					if tc.name == "exhaust" {
+						event = strings.ReplaceAll(event, `"old"`, fmt.Sprintf(`"try-%d"`, attempt))
+					}
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+					if tc.name == "recover" && event == delta {
+						// Completion is unavailable until the client sees the first output.
+						w.(http.Flusher).Flush()
+						select {
+						case <-outputReceived:
+						case <-r.Context().Done():
+							return
+						case <-time.After(3 * time.Second):
+							t.Error("output was held until completion")
+							return
+						}
+					}
+				}
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			require.NoError(t, err)
+			var body strings.Builder
+			scanner := bufio.NewScanner(response.Body)
+			for scanner.Scan() {
+				body.WriteString(scanner.Text() + "\n")
+				if tc.name == "recover" && scanner.Text() == "data: "+delta {
+					close(outputReceived)
+				}
+			}
+			require.NoError(t, scanner.Err())
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, int32(tc.requests), attempts.Load())
+			want := failed
+			if tc.requests == 2 {
+				want = succeeded
+			}
+			var expected strings.Builder
+			for _, data := range want {
+				var event dto.ResponsesStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(data, &event))
+				fmt.Fprintf(&expected, "event: %s\ndata: %s\n\n", event.Type, data)
+			}
+			wantBody := expected.String()
+			if tc.name == "exhaust" {
+				wantBody = strings.ReplaceAll(wantBody, `"old"`, `"try-4"`)
+			}
+			assert.Equal(t, wantBody, body.String())
+			assertResponsesWSAccounting(t, fixture, []int{charge})
+			var log model.Log
+			require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
+			lines := warnings()
+			assert.NotContains(t, lines+log.Other+log.Content, "private-marker")
+			assert.NotContains(t, lines+log.Other+log.Content, "opaque_vendor_fault")
+			if tc.decision != "" {
+				assert.Contains(t, log.Other, tc.decision)
+			}
+			if tc.requests == 2 {
+				assert.Contains(t, log.Other, "request_completed")
+				assert.Equal(t, 1000, log.PromptTokens)
+				assert.Equal(t, 1, log.CompletionTokens)
+				assert.Contains(t, log.Other, "responses_failures")
+				assert.Contains(t, lines, "responses_failure ")
+				assert.Contains(t, lines, `"attempt":1`)
+				assert.Contains(t, lines, `"http_status":200`)
+			}
+			if tc.name == "recover" || tc.name == "exhaust" {
+				assert.Contains(t, log.Other, `"policy_status":500`)
+				assert.NotContains(t, lines+log.Other, `"event_status"`)
+				assert.NotContains(t, log.Other, `"status":500`)
+				assert.NotContains(t, log.Other, "disable_requested")
+				assert.Contains(t, lines, "responses_sse_retry ")
+				userLogs, err := model.GetLogByTokenId(fixture.token.Id)
+				require.NoError(t, err)
+				require.Len(t, userLogs, 1)
+				assert.NotContains(t, userLogs[0].Other, "responses_failures")
+				assert.NotContains(t, userLogs[0].Other, "policy_status")
+			}
+			if tc.name == "exhaust" {
+				assert.Equal(t, 4, strings.Count(lines, "responses_failure "))
+				assert.Contains(t, lines, `"attempt":4`)
+				assert.Contains(t, log.Other, "stream_not_successful")
+			}
+		})
+	}
 }
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
