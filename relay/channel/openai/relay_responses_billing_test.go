@@ -12,12 +12,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -65,7 +67,9 @@ type responsesLifecycleWriter struct {
 	waitForCleanup    bool
 	failWrite         int
 	writeErr          error
+	writeFailed       chan struct{}
 	flushErr          error
+	onFlush           func()
 	writes            int
 	needle            string
 }
@@ -73,6 +77,9 @@ type responsesLifecycleWriter struct {
 func (w *responsesLifecycleWriter) Write(p []byte) (int, error) {
 	w.writes++
 	if w.writes == w.failWrite {
+		if w.writeFailed != nil {
+			close(w.writeFailed)
+		}
 		return 0, w.writeErr
 	}
 	n, err := w.ResponseRecorder.Write(p)
@@ -86,6 +93,9 @@ func (w *responsesLifecycleWriter) Write(p []byte) (int, error) {
 
 func (w *responsesLifecycleWriter) Flush() {
 	w.ResponseRecorder.Flush()
+	if w.onFlush != nil {
+		w.onFlush()
+	}
 	if !strings.Contains(w.Body.String(), w.needle) || w.body == nil {
 		return
 	}
@@ -216,6 +226,276 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				default:
 					t.Fatal("upstream body was not closed")
 				}
+			}
+		})
+	}
+}
+
+func TestResponsesSSERetryStreamBoundaries(t *testing.T) {
+	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
+	common.RetryTimes, constant.StreamingTimeout = 3, 5
+	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
+	const created = `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
+	// Synthetic SSE, including metadata and comments the scanner skips.
+	const notice = ": keepalive\r\n\r\nevent: keepalive\r\ndata: " + `{"sequence_number":3,"type":"keepalive"}` + "\r\n\r\n"
+	const ping = `data: {"type":"ping"}` + "\n\n"
+	const image = `"image":{"context_compression":"enabled"}`
+	initial := func(fields string) string {
+		return `data: {"type":"response.created","response":{` + fields + "}}\n\n" + failed
+	}
+	beforeFailure := func(raw string) string { return "data: " + raw + "\n\n" + failed }
+	for _, tc := range []struct {
+		name, data, block string
+	}{
+		{"empty", "", ""}, {"init-only", created, ""}, {"cancelled", created + failed, ""},
+		{"uninitialized", failed, "not_initialized"},
+		{"cancel-after-failure", failed, "client_cancelled"},
+		{"scanner-error", failed, "scanner_error"},
+		{"malformed", "data: broken\n\n" + failed, "invalid_json"},
+		{"frame-limit", strings.Repeat(created, 8) + failed, "frame_limit"},
+		{"byte-limit", strings.Replace(created, `"status"`, `"id":"`+strings.Repeat("a", 64<<10)+`","status"`, 1) + failed, "byte_limit"},
+		{"invalid-stream", "not an SSE field\n\ndata: broken\n\n" + failed, "malformed_sse"},
+		{"late-invalid-stream", failed + "bad field\n\n", "malformed_sse"},
+		{"earlier-event", `data: {"type":"private-event"}` + "\n\nbad field\n\n" + failed, "unknown_event"},
+		{"wire", strings.Repeat(notice, 7) + failed + "data: [DONE]\n\n", ""},
+		{"notice-limit", strings.Repeat(ping, 8) + failed, "frame_limit"},
+		{"notice-bytes", strings.Replace(notice, "{", "{"+strings.Repeat(" ", (64<<10)-40), 1) + failed, "byte_limit"},
+		{"late-notice", failed + ping, "after_failure"},
+		{"notice-write", created + notice + failed, ""},
+		{"notice-flush", notice + failed, ""},
+		{"missing-type", beforeFailure(`{"sequence_number":3}`), "missing_event_type"},
+		{"empty-type", beforeFailure(`{"type":""}`), "empty_event_type"},
+		{"null-type", beforeFailure(`{"type":null}`), "invalid_event_type"},
+		{"numeric-type", beforeFailure(`{"type":3}`), "invalid_event_type"},
+		{"wrong-case", beforeFailure(`{"type":"Ping"}`), "unknown_event"},
+		{"status-event", beforeFailure(`{"type":"response.waiting","status":"queued"}`), "unknown_event"},
+		{"duplicate-type", beforeFailure(`{"type":"private","t\u0079pe":"ping"}`), "invalid_envelope"},
+		{"conflicting-type", beforeFailure(`{"type":"ping","Type":"response.created"}`), "invalid_event_type"},
+		{"missing-sequence", beforeFailure(`{"type":"keepalive"}`), "invalid_keepalive"},
+		{"null-sequence", beforeFailure(`{"type":"keepalive","sequence_number":null}`), "invalid_keepalive"},
+		{"negative", beforeFailure(`{"type":"keepalive","sequence_number":-1}`), "invalid_keepalive"},
+		{"decimal", beforeFailure(`{"type":"keepalive","sequence_number":1.0}`), "invalid_keepalive"},
+		{"exponent", beforeFailure(`{"type":"keepalive","sequence_number":1e0}`), "invalid_keepalive"},
+		{"string", beforeFailure(`{"type":"keepalive","sequence_number":"1"}`), "invalid_keepalive"},
+		{"overflow", beforeFailure(`{"type":"keepalive","sequence_number":18446744073709551616}`), "invalid_keepalive"},
+		{"duplicate-sequence", beforeFailure(`{"type":"keepalive","sequence_number":-1,"sequence_number":1}`), "invalid_envelope"},
+		{"ping-sequence", beforeFailure(`{"type":"response.ping","sequence_number":0}`), "invalid_keepalive"},
+		{"notice-error", beforeFailure(`{"type":"response.heartbeat","error":{}}`), "invalid_keepalive"},
+		{"notice-status", beforeFailure(`{"type":"ping","status":"failed"}`), "invalid_keepalive"},
+		{"notice-usage", beforeFailure(`{"type":"ping","usage":null}`), "invalid_keepalive"},
+		{"notice-tool", beforeFailure(`{"type":"ping","tool_usage":{}}`), "invalid_keepalive"},
+		{"notice-output", beforeFailure(`{"type":"keepalive","sequence_number":1,"delta":"text"}`), "invalid_keepalive"},
+		{"notice-response", beforeFailure(`{"type":"ping","response":{}}`), "invalid_keepalive"},
+		{"nested-type", initial(`"type":"ping"`), "invalid_event_type"},
+		{"initial-conflict", beforeFailure(`{"type":"response.created","response":{"status":"queued"},"status":"completed"}`), "initial_status"},
+		{"image-level", beforeFailure(`{"type":"response.created","response":{},` + image + `}`), "invalid_image_config"},
+		{"image-extra", initial(`"image":{"context_compression":"enabled","extra":null}`), "invalid_image_config"},
+		{"image-empty", initial(`"image":{}`), "invalid_image_config"},
+		{"image-null", initial(`"image":null`), "invalid_image_config"},
+		{"image-value", initial(`"image":{"context_compression":"auto"}`), "invalid_image_config"},
+		{"image-type", initial(`"image":{"context_compression":true}`), "invalid_image_config"},
+		{"image-duplicate", initial(`"image":{"context_compression":true,"context_compression":"disabled"}`), "invalid_envelope"},
+		{"duplicate-response", beforeFailure(`{"type":"response.created","response":{"tool_usage":{}},"response":{` + image + `}}`), "invalid_envelope"},
+		{"image-usage", initial(image + `,"usage":{"input_tokens":1}`), "unsafe_usage"},
+		{"image-cache", initial(image + `,"prompt_cache_options":{}`), "invalid_cache_options"},
+		{"access", initial(`"access_programs":{}`), "access_policy"},
+		{"transformations", initial(`"input_transformations":[]`), "reasoning_transformations"},
+		{"cache-diagnostics", initial(`"prompt_cache_diagnostics":{}`), "cache_diagnostics"},
+		{"unknown-object", initial(`"private":{}`), "unknown_response_object"},
+		{"unknown-array", initial(`"private":[]`), "unknown_response_array"},
+		{"unknown-null", initial(`"private":null`), "unknown_response_null"},
+		{"write-error", created + `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + failed, ""},
+		{"ping-error", created + failed, "ping_failed"},
+		{"extra-event", failed + created, "after_failure"}, {"duplicate-terminal", failed + failed, "multiple_terminals"},
+		{"heartbeat", created + failed + "data: [DONE]\n\n", ""},
+		{"id-mismatch", `data: {"type":"response.created","response":{"id":"first"}}` + "\n\n" + strings.Replace(failed, `"status"`, `"id":"second","status"`, 1), "response_id_mismatch"},
+		{"invalid-status", `data: {"type":"response.failed","response":{"status":500}}` + "\n\n", "invalid_response_status"},
+		{"unknown-terminal", `data: {"type":"response.done","response":{"status":"failed"}}` + "\n\n", "unclassified_event"},
+		{"excluded-category", `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"timeout","status":500}}}` + "\n\n", "excluded_category"},
+		{"error-field", `data: {"type":"response.failed","response":{"status":"failed","error":{"private":true}}}` + "\n\n", "unknown_error_field"},
+		{"event-field", `data: {"type":"response.failed","private":1,"response":{"status":"failed"}}` + "\n\n", "unknown_event_field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder()}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			switch tc.name {
+			case "cancelled":
+				cancel()
+			case "notice-flush":
+				writer.flushErr = io.ErrClosedPipe
+			case "write-error", "notice-write":
+				writer.failWrite, writer.writeErr = 1, io.ErrClosedPipe
+			case "ping-error":
+				writer.failWrite, writer.writeErr, writer.writeFailed = 1, io.ErrClosedPipe, make(chan struct{})
+				stop := helper.StartStreamKeepAlive(c, time.Millisecond)
+				defer stop()
+				select {
+				case <-writer.writeFailed:
+				case <-time.After(time.Second):
+					t.Fatal("keepalive did not write")
+				}
+				stop()
+			case "heartbeat":
+				require.NoError(t, helper.PingData(c))
+			}
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 3}}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.data))}
+			switch tc.name {
+			case "uninitialized":
+				info.ResponsesSSERetry = nil
+			case "scanner-error", "cancel-after-failure":
+				body := &responsesLifecycleBody{data: strings.NewReader(tc.data), waiting: make(chan struct{}), closed: make(chan struct{})}
+				if tc.name == "scanner-error" {
+					body.readErr = io.ErrUnexpectedEOF
+				} else {
+					go func() {
+						<-body.waiting // the scanner has queued the failure
+						cancel()
+					}()
+				}
+				resp.Body = body
+			}
+			observations := 0
+			info.VendorToolUsage = func([]byte) map[string]int { observations++; return nil }
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.name == "heartbeat" || tc.name == "wire", info.ResponsesSSERetry != nil && info.ResponsesSSERetry.Retry)
+			if tc.block != "" {
+				failures := info.StreamStatus.ResponsesFailures()
+				require.Len(t, failures, 1)
+				assert.Equal(t, tc.block, failures[0].RetryBlockReason)
+				assert.Empty(t, service.RequestPolicy(c).Events())
+			}
+			switch tc.name {
+			case "empty":
+				assert.True(t, info.StreamStatus.EndedWithoutEvent())
+			case "heartbeat":
+				assert.Equal(t, ": PING\n\n", writer.Body.String())
+				assert.Nil(t, usage)
+			case "wire":
+				assert.Equal(t, strings.Repeat(": PING\n\n", 7), writer.Body.String())
+				assert.Nil(t, usage)
+				assert.Zero(t, observations)
+			case "notice-limit":
+				assert.Equal(t, strings.Repeat(": PING\n\n", 8)+strings.Repeat("event: ping\n"+ping, 8)+"event: response.failed\n"+failed, writer.Body.String())
+				assert.Equal(t, 1, observations)
+			case "write-error", "notice-write", "notice-flush":
+				assert.True(t, info.StreamStatus.HasErrors())
+				assert.Empty(t, service.RequestPolicy(c).Events())
+				assert.NotContains(t, writer.Body.String(), "data:")
+			case "init-only":
+				assert.Contains(t, writer.Body.String(), "event: response.created")
+			case "cancelled", "cancel-after-failure":
+				assert.Empty(t, writer.Body.String())
+			case "unknown-terminal":
+				assert.Contains(t, writer.Body.String(), "event: response.done")
+			default:
+				assert.Contains(t, writer.Body.String(), "event: response.failed")
+			}
+		})
+	}
+}
+
+func TestResponsesSSERetryPrefixTimeout(t *testing.T) {
+	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
+	common.RetryTimes, constant.StreamingTimeout = 1, 60
+	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
+	synctest.Test(t, func(t *testing.T) {
+		const ping = `data: {"type":"ping"}` + "\n\n"
+		const failure = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
+		body, upstream := io.Pipe()
+		defer upstream.Close()
+		start := time.Now()
+		var flushes []time.Duration
+		w := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder(), onFlush: func() {
+			flushes = append(flushes, time.Since(start))
+		}}
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+			ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 1}}
+		go func() {
+			_, err := OaiResponsesStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: body})
+			assert.Nil(t, err)
+		}()
+		_, err := io.WriteString(upstream, ": comment\n\n")
+		require.NoError(t, err)
+		<-time.After(10 * time.Second)
+		_, err = io.WriteString(upstream, ping)
+		require.NoError(t, err)
+		<-time.After(29 * time.Second)
+		_, err = io.WriteString(upstream, ping)
+		require.NoError(t, err)
+		<-time.After(2 * time.Second)
+		_, err = io.WriteString(upstream, failure)
+		require.NoError(t, err)
+		require.NoError(t, upstream.Close())
+		synctest.Wait()
+		assert.False(t, info.ResponsesSSERetry.Retry)
+		// Two live comments, both JSON events at the original deadline, then failure.
+		assert.Equal(t, []time.Duration{10 * time.Second, 39 * time.Second, 40 * time.Second, 40 * time.Second, 41 * time.Second}, flushes)
+		const released = ": PING\n\n: PING\n\n" + "event: ping\n" + ping + "event: ping\n" + ping
+		assert.Equal(t, released+"event: response.failed\n"+failure, w.Body.String())
+		failures := info.StreamStatus.ResponsesFailures()
+		require.Len(t, failures, 1)
+		assert.Equal(t, "prefix_timeout", failures[0].RetryBlockReason)
+	})
+}
+
+func TestResponsesSSERetryCacheOptions(t *testing.T) {
+	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
+	common.RetryTimes, constant.StreamingTimeout = 1, 5
+	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
+	const valid = `{"mode":"explicit","ttl":"30m"}`
+	for _, tc := range []struct {
+		name, value string
+		retry       bool
+	}{
+		{"required-only", valid, true}, {"nullable", "null", true},
+		{"wrong-level", valid, false}, {"array", "[]", false},
+		{"missing-mode", `{"ttl":"30m"}`, false}, {"missing-ttl", `{"mode":"implicit"}`, false},
+		{"bad-mode", `{"mode":"auto","ttl":"12h"}`, false}, {"bad-ttl", `{"mode":"explicit","ttl":"24h"}`, false},
+		{"wrong-type", `{"mode":{},"ttl":"12h"}`, false},
+		{"bad-id", `{"mode":"implicit","ttl":"12h","comparison_response_id":1}`, false},
+		{"extra-field", `{"mode":"implicit","ttl":"12h","extra":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `{"type":"response.failed","response":{"status":"failed","prompt_cache_options":` + tc.value + `}}`
+			if tc.name == "wrong-level" {
+				data = `{"type":"response.failed","response":{"status":"failed"},"prompt_cache_options":` + tc.value + `}`
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 1}}
+			observations := 0
+			info.VendorToolUsage = func([]byte) map[string]int { observations++; return nil }
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + data + "\n\n"))}
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.retry, info.ResponsesSSERetry.Retry)
+			failures := info.StreamStatus.ResponsesFailures()
+			require.Len(t, failures, 1)
+			if tc.retry {
+				assert.Empty(t, failures[0].RetryBlockReason)
+				assert.Empty(t, w.Body.String())
+				assert.Zero(t, observations)
+				assert.Nil(t, usage)
+			} else {
+				assert.Equal(t, "invalid_cache_options", failures[0].RetryBlockReason)
+				assert.Equal(t, "event: response.failed\ndata: "+data+"\n\n", w.Body.String())
+				assert.Equal(t, 1, observations)
+				require.NotNil(t, usage)
+				assert.Zero(t, usage.TotalTokens)
 			}
 		})
 	}

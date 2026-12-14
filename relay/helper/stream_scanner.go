@@ -125,6 +125,19 @@ type StreamScannerOption func(*streamScannerConfig)
 
 type streamScannerConfig struct {
 	isFirstResponse func(data string) bool
+	prefixTimeout   time.Duration
+	flushPrefix     func() error
+	onMalformed     func()
+}
+
+// WithStreamPrefix bounds the delay of withheld data even if the
+// upstream sends only comments. The stream owner serializes the flush with
+// both data and ping writes, starting the clock at the first data frame.
+func WithStreamPrefix(timeout time.Duration, flush func() error, onMalformed func()) StreamScannerOption {
+	return func(cfg *streamScannerConfig) {
+		cfg.prefixTimeout, cfg.flushPrefix = timeout, flush
+		cfg.onMalformed = onMalformed
+	}
 }
 
 // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
@@ -234,6 +247,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			defer func() {
 				if r := recover(); r != nil {
 					logger.LogError(c, common.LogText("ping goroutine panic: %v", r))
+					c.Set("stream_ping_failed", true)
 					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic: %v", r))
 					stop()
 				}
@@ -256,6 +270,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 						err = PingData(c)
 					}()
 					if err != nil {
+						c.Set("stream_ping_failed", true)
 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
 						return
@@ -277,6 +292,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	dataChan := make(chan string, 10)
+	// Published once by the scanner before sending the first data frame.
+	// Neither queued frames nor a slow ping write may restart the window.
+	var prefixDeadline time.Time
 	sr := newStreamResult(info.StreamStatus)
 
 	wg.Add(1)
@@ -289,14 +307,45 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
+		var deadline <-chan time.Time
+		for {
+			var data string
+			var ok, ended bool
+			select {
+			case data, ok = <-dataChan:
+				if !ok {
+					if deadline == nil {
+						return
+					}
+					// EOF can win the select with a timer already due.
+					ended = true
+					break
+				}
+				if data == "" {
+					cfg.onMalformed()
+					continue
+				}
+				if cfg.flushPrefix != nil && deadline == nil {
+					deadline = time.After(time.Until(prefixDeadline))
+				}
+			case <-deadline:
+				// No new data. Flush the prefix under the same write lock.
+			}
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
-				dataHandler(data, sr)
+				if deadline != nil && !time.Now().Before(prefixDeadline) {
+					if err := cfg.flushPrefix(); err != nil {
+						sr.Stop(err)
+					}
+					cfg.flushPrefix, deadline = nil, nil
+				}
+				if ok && !sr.IsStopped() {
+					dataHandler(data, sr)
+				}
 			}()
-			if sr.IsStopped() {
+			if ended || sr.IsStopped() {
 				return
 			}
 		}
@@ -316,6 +365,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
+		reportMalformed := cfg.onMalformed != nil
 		for scanner.Scan() {
 			// 检查是否需要停止
 			select {
@@ -335,6 +385,18 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			if !hasDataPrefix && data != "[DONE]" {
 				field, _, _ := strings.Cut(data, ":")
 				sseField := field == "" || field == "event" || field == "id" || field == "retry"
+				if !sseField && reportMalformed {
+					// Empty data never enters the queue. Use one marker so the data
+					// owner sees the anomaly in wire order even if scanning runs ahead.
+					reportMalformed = false
+					select {
+					case dataChan <- "":
+					case <-ctx.Done():
+						return
+					case <-stopChan:
+						return
+					}
+				}
 				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText {
 					if nonEventText.Len() > 0 {
 						nonEventText.WriteByte('\n')
@@ -347,6 +409,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
+				if cfg.prefixTimeout > 0 && prefixDeadline.IsZero() {
+					prefixDeadline = time.Now().Add(cfg.prefixTimeout)
+				}
 				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
 				}

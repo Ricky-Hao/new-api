@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -75,12 +76,43 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	prefix := responsesSSEPrefix{accumulator: accumulator}
+	var options []helper.StreamScannerOption
+	switch {
+	case info.ResponsesSSERetry == nil:
+		prefix.block("not_initialized")
+	case resp.StatusCode != http.StatusOK:
+		prefix.block("http_status")
+	case common.RetryTimes <= 0:
+		prefix.block("retry_disabled")
+	case len(resp.Header.Values("X-Codex-Turn-State")) > 0:
+		prefix.block("turn_state_header")
+	case len(resp.Header.Values("X-Reasoning-Included")) > 0:
+		prefix.block("reasoning_header")
+	default:
+		prefix.open = true
+		options = append(options, helper.WithStreamPrefix(30*time.Second, func() error {
+			prefix.block("prefix_timeout")
+			return prefix.flush(c, nil)
+		}, func() { prefix.block("malformed_sse") }))
+	}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
 		// 检查当前数据是否包含 completed 状态和 usage 信息
 		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+		if common.UnmarshalJsonStr(data, &streamResponse) != nil {
+			reason := "invalid_json"
+			if prefix.open && len(data) <= 64<<10 {
+				_, reason = responsesPrefixEnvelope(data, nil)
+			}
+			prefix.block(reason)
+			if writeErr := prefix.flush(c, nil); writeErr != nil {
+				sr.Stop(writeErr)
+				return
+			}
+			// Decoder errors can quote upstream values.
+			err := fmt.Errorf("invalid Responses SSE frame")
 			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
 			sr.Error(err)
 			return
@@ -89,7 +121,26 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		info.ObserveResponsesEvent(c, &streamResponse, common.StringToByteSlice(data), resp.StatusCode, false)
+		if prefix.open && prefix.hold(&streamResponse, data) {
+			// Keep the connection live without committing attempt-specific JSON.
+			// The scanner serializes this with its periodic transport pings.
+			if responsesKeepalive(streamResponse.Type) {
+				if err := helper.PingData(c); err != nil {
+					prefix.block("ping_failed")
+					sr.Stop(prefix.flush(c, err))
+				}
+			}
+			return
+		}
+		var writeErr error
+		if prefix.open {
+			writeErr = prefix.flush(c, nil)
+		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+		if writeErr != nil {
+			sr.Stop(writeErr)
+			return
+		}
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
@@ -98,7 +149,19 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
 			sr.Done()
 		}
-	})
+	}, options...)
+
+	// All scanner and heartbeat writes have joined. Only a clean end with a
+	// single, explicit failure and no committed events can discard the prefix.
+	retry := prefix.open && prefix.failure && prefix.blockReason == "" && prefix.shouldRetry(c, info)
+	info.StreamStatus.LogResponsesSSEFailures(c, prefix.blockReason)
+	if retry {
+		info.ResponsesSSERetry.Retry = true
+		return nil, nil
+	}
+	if err := prefix.flush(c, nil); err != nil {
+		info.StreamStatus.RecordError(err.Error())
+	}
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()

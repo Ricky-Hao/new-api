@@ -26,6 +26,7 @@ type streamKeepAliveWriter struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	pingContext *gin.Context
+	pingFailed  bool // read only after stop joins the keepalive
 }
 
 func (writer *streamKeepAliveWriter) stop() {
@@ -113,7 +114,12 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
 	c.Writer = writer
 	go writer.keepAlive(ctx, interval)
-	return writer.stop
+	return func() {
+		writer.stop()
+		if writer.pingFailed {
+			c.Set("stream_ping_failed", true)
+		}
+	}
 }
 
 // keepAliveWriter 返回 c.Writer 链上的请求保活，包括被其他 writer（如请求插件的回复检查）包裹的情况。
@@ -137,6 +143,7 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 	defer writer.cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			writer.pingFailed = true
 			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
 		}
 	}()
@@ -147,7 +154,11 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if ctx.Err() != nil || writer.ping() != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if writer.ping() != nil {
+				writer.pingFailed = true
 				return
 			}
 		}
