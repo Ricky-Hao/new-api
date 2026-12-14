@@ -2,7 +2,13 @@
 
 这是 [Ricky-Hao/new-api](https://github.com/Ricky-Hao/new-api) 的维护仓，应用来自 [QuantumNous/new-api](https://github.com/QuantumNous/new-api)。维护分支和默认分支继续使用 `main`，只保存补丁、清单、必要工具、CI、Devcontainer 和说明/许可。每次同步上游都从清单生成一个独立的完整应用分支，保留上游历史和逐组补丁实现提交，供查看、开发和复现。
 
-[`manifest.json`](manifest.json) 是上游完整 SHA、准确来源 ref、应用分支名、补丁顺序和依赖的唯一事实来源。持久连接中断和历史隔离见 [`response-interrupt`](patches/response-interrupt/README.md)。Responses SSE 和 WebSocket 失败的查询方法、字段及脱敏边界见 [`responses-failure-logs`](patches/responses-failure-logs/README.md)。应用分支是可重建的版本快照，业务修改须回写补丁。增加其他补丁、回写修改、退役补丁、更新上游及从 rc.52 升级的注意事项见 [MAINTENANCE.md](MAINTENANCE.md)。
+[`manifest.json`](manifest.json) 是上游完整 SHA、准确来源 ref、应用分支名、补丁顺序和依赖的唯一事实来源。
+
+- 持久连接中断和历史隔离见 [`response-interrupt`](patches/response-interrupt/README.md)。
+- Responses SSE 和 WebSocket 失败的查询方法、字段及脱敏边界见 [`responses-failure-logs`](patches/responses-failure-logs/README.md)。
+- 原生 Responses SSE 在交付前重试的条件、`RESPONSES_SSE_RETRY_UNKNOWN` 开关及耗时风险见 [`responses-sse-retry`](patches/responses-sse-retry/README.md)。
+
+应用分支是可重建的版本快照，业务修改须回写补丁。增加其他补丁、回写修改、退役补丁、更新上游及从 rc.52 升级的注意事项见 [MAINTENANCE.md](MAINTENANCE.md)。
 
 ```text
 manifest.json                  固定 base、应用 ref/branch 和唯一有序清单

@@ -1,0 +1,18 @@
+{
+  "checks": [
+    {
+      "name": "Native HTTP Responses SSE retries, final delivery, accounting and private diagnostics",
+      "tier": "focused",
+      "cwd": ".",
+      "requires": ["go.mod", "controller/responses_websocket_test.go", "relay/channel/openai/responses_sse_retry.go"],
+      "command": ["go", "test", "./controller", "-run", "^TestResponses(SSERetry|HTTPHealthCountsFinalResult)$", "-count=1", "-v"]
+    },
+    {
+      "name": "Responses SSE replay boundaries and stream keepalive handoff",
+      "tier": "focused",
+      "cwd": ".",
+      "requires": ["relay/channel/openai/relay_responses_billing_test.go", "relay/helper/stream_scanner_test.go"],
+      "command": ["go", "test", "./relay/channel/openai", "./relay/helper", "-run", "^Test(ResponsesSSERetryStreamBoundaries|StreamScannerHandler_RequestKeepAliveHandoff)$", "-count=1", "-v"]
+    }
+  ]
+}
