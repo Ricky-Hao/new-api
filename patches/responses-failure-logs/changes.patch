@@ -1,0 +1,542 @@
+diff --git a/controller/responses_websocket_test.go b/controller/responses_websocket_test.go
+index 698b907e1d52f6f8c3ae737fc79cc1503c9d7477..c27b0aef6f5d771e70c99e93913c8a47a7cd41d8 100644
+--- a/controller/responses_websocket_test.go
++++ b/controller/responses_websocket_test.go
+@@ -982,6 +982,7 @@ func TestResponsesWebSocketInterruptControlErrorsDoNotHideNewFailures(t *testing
+ 	for _, scenario := range []string{"rejected before acceptance", "failed after acceptance", "failed with control pending"} {
+ 		t.Run(scenario, func(t *testing.T) {
+ 			accepted := scenario != "rejected before acceptance"
++			warnings := captureResponsesWarnings(t)
+ 			controlPending := scenario == "failed with control pending"
+ 			const rejection = `{"type":"error","event_id":"wrong-interrupt","status":400,"error":{"type":"invalid_request_error","code":"response_not_found","message":"No such response"}}`
+ 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+@@ -1066,6 +1067,10 @@ func TestResponsesWebSocketInterruptControlErrorsDoNotHideNewFailures(t *testing
+ 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+ 			fixture.closeAndWait(t)
+ 			assertResponsesWSAccounting(t, fixture, quotas)
++			lines := warnings()
++			assert.Equal(t, 1, strings.Count(lines, "responses_failure "))
++			assert.Contains(t, lines, "responses-ws-billing-ws-1 | responses_failure ")
++			assert.NotContains(t, lines, "response_not_found")
+ 		})
+ 	}
+ }
+@@ -1231,7 +1236,31 @@ func TestResponsesWebSocketInterruptReceiptAcrossCompletion(t *testing.T) {
+ 	}
+ }
+ 
++func captureResponsesWarnings(t *testing.T) func() string {
++	t.Helper()
++	file, err := os.CreateTemp(t.TempDir(), "warnings")
++	require.NoError(t, err)
++	common.LogWriterMu.Lock()
++	previous := gin.DefaultErrorWriter
++	gin.DefaultErrorWriter = file
++	common.LogWriterMu.Unlock()
++	t.Cleanup(func() {
++		common.LogWriterMu.Lock()
++		gin.DefaultErrorWriter = previous
++		common.LogWriterMu.Unlock()
++		require.NoError(t, file.Close())
++	})
++	return func() string {
++		data, err := os.ReadFile(file.Name())
++		require.NoError(t, err)
++		return string(data)
++	}
++}
++
+ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing.T) {
++	previous := constant.ErrorLogEnabled
++	constant.ErrorLogEnabled = false
++	t.Cleanup(func() { constant.ErrorLogEnabled = previous })
+ 	for _, tc := range []struct {
+ 		name, upstream, wantType, wantMessage string
+ 		status                                int
+@@ -1239,8 +1268,10 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
+ 		{name: "structured error", upstream: `{"type":"error","response_id":"rejected","status":400,"error":{"type":"invalid_request_error","code":"invalid_input","message":"Invalid input"}}`, status: http.StatusBadRequest, wantType: "invalid_request_error", wantMessage: "Invalid input"},
+ 		// A frame without an error object is still reported as a request error.
+ 		{name: "bare error", upstream: `{"type":"error","status":500,"message":"upstream rejected"}`, status: http.StatusInternalServerError, wantType: "invalid_request_error", wantMessage: "upstream rejected"},
++		{name: "no status", upstream: `{"type":"error","code":"rate_limit_exceeded","message":"Rate limit for private-user"}`, status: http.StatusBadRequest, wantType: "invalid_request_error", wantMessage: "Rate limit for private-user"},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
++			warnings := captureResponsesWarnings(t)
+ 			preConsumed := make(chan int, 1)
+ 			tokenID := make(chan int, 1)
+ 			// Pre-consume no longer estimates completion tokens, so an output-priced expression reserves nothing to refund.
+@@ -1293,6 +1324,29 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
+ 			}
+ 			fixture.closeAndWait(t)
+ 			assertResponsesWSAccounting(t, fixture, nil)
++			lines := warnings()
++			require.Equal(t, 1, strings.Count(lines, "responses_failure "))
++			_, payload, found := strings.Cut(lines, "responses-ws-billing-ws-0 | responses_failure ")
++			require.True(t, found)
++			payload, _, _ = strings.Cut(payload, "\n")
++			var failure map[string]any
++			require.NoError(t, common.UnmarshalJsonStr(payload, &failure))
++			assert.Equal(t, "websocket", failure["transport"])
++			assert.Equal(t, float64(101), failure["http_status"])
++			assert.Equal(t, float64(fixture.channel.Id), failure["channel_id"])
++			assert.Equal(t, float64(1), failure["attempt"])
++			assert.Equal(t, "error", failure["event"])
++			assert.Equal(t, true, failure["rejected"])
++			assert.Equal(t, false, failure["has_output"])
++			assert.NotContains(t, lines, tc.wantMessage)
++			if tc.name == "no status" {
++				assert.NotContains(t, failure, "event_status")
++				assert.NotContains(t, failure, "error_type")
++				assert.Equal(t, "rate_limit_exceeded", failure["code"])
++				assert.Equal(t, "rate_limit", failure["reason"])
++			} else {
++				assert.Equal(t, float64(tc.status), failure["event_status"])
++			}
+ 		})
+ 	}
+ }
+@@ -1365,22 +1419,35 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+ 			name, expression, terminal string
+ 			// sseTerminal is the flat error envelope used by the Responses SSE
+ 			// protocol; the WebSocket protocol nests the error instead.
+-			sseTerminal string
+-			delta       bool
+-			failed      bool
+-			ignored     bool
++			sseTerminal    string
++			delta          bool
++			toolDelta      bool
++			terminalOutput bool
++			firstFrame     bool
++			failed         bool
++			ignored        bool
+ 		}{
+ 			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
+ 			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
+ 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
+ 			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
++			{name: "tool-output", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.done","response":{"id":"first","status":"failed","error":{"type":"server_error","code":"upstream_timeout","status_code":"504","message":"sensitive upstream detail"}}}`, toolDelta: true, failed: true},
++			{name: "terminal-tool-only", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","output":[{"type":"function_call","name":"private-tool-input","arguments":"{}"}]}}`, terminalOutput: true, failed: true},
++			{name: "first-event-failure", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, sseTerminal: `{"type":"error","code":"server_error","error_type":"api_error","message":"sensitive upstream detail"}`, firstFrame: true, failed: true},
+ 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
+ 			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
+ 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
+ 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
+ 		} {
+ 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
++				warnings := captureResponsesWarnings(t)
+ 				events := []string{`{"type":"response.created","response":{"id":"first","status":"in_progress"}}`}
++				if tc.firstFrame {
++					events = nil
++				}
++				if tc.toolDelta {
++					events = append(events, `{"type":"response.function_call_arguments.delta","delta":"private-tool-input"}`)
++				}
+ 				if tc.delta {
+ 					events = append(events, `{"type":"response.output_text.delta","delta":"hello"}`)
+ 				}
+@@ -1457,10 +1524,39 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+ 				var other map[string]any
+ 				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+ 				stream := other["stream_status"].(map[string]any)
++				lines := warnings()
++				admin := other["admin_info"].(map[string]any)
+ 				if tc.failed {
++					require.Equal(t, 1, strings.Count(lines, "responses_failure "))
++					assert.Contains(t, lines, logs[0].RequestId+" | responses_failure ")
++					failures, ok := admin["responses_failures"].([]any)
++					require.True(t, ok)
++					require.Len(t, failures, 1)
++					failure := failures[0].(map[string]any)
++					assert.Equal(t, tc.delta || tc.toolDelta || tc.terminalOutput, failure["has_output"])
++					assert.NotContains(t, failure, "rejected")
++					if tc.firstFrame && transport == "http-sse" {
++						assert.Equal(t, "error", failure["event"])
++						assert.Equal(t, "api_error", failure["error_type"])
++						assert.Equal(t, "server_error", failure["code"])
++					}
++					if tc.toolDelta {
++						assert.Equal(t, "response.done", failure["event"])
++						assert.Equal(t, float64(504), failure["event_status"])
++						assert.Equal(t, "server_error", failure["error_type"])
++						assert.Equal(t, "upstream_timeout", failure["code"])
++					} else if tc.firstFrame || tc.sseTerminal == "" || transport == "http-sse" {
++						assert.NotContains(t, failure, "event_status")
++					} else {
++						assert.Equal(t, "error", failure["event"])
++						assert.Contains(t, failure, "event_status")
++					}
++					assert.NotContains(t, logs[1].Other, "responses_failures")
+ 					assert.Equal(t, "error", stream["status"])
+ 					assert.Equal(t, "failed", stream["response_status"])
+ 				} else {
++					assert.NotContains(t, lines, "responses_failure ")
++					assert.NotContains(t, admin, "responses_failures")
+ 					assert.Equal(t, "ok", stream["status"])
+ 					if tc.name == "completed-at-output-limit" {
+ 						assert.Equal(t, "incomplete", stream["response_status"])
+@@ -1469,6 +1565,8 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+ 					}
+ 				}
+ 				assert.NotContains(t, logs[0].Other, "sensitive upstream detail")
++				assert.NotContains(t, lines, "sensitive upstream detail")
++				assert.NotContains(t, logs[0].Other+lines, "private-tool-input")
+ 				expectedRequests := int64(len(quotas))
+ 				if tc.ignored {
+ 					expectedRequests--
+@@ -1481,6 +1579,64 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+ 	}
+ }
+ 
++func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
++	warnings := captureResponsesWarnings(t)
++	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
++	var attempts atomic.Int32
++	const failed = `{"type":"response.failed","response":{"status":"failed","usage":null,"error":{"status":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit for confidential-person@example.invalid"}}}`
++	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
++		attempts.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		for _, event := range []string{
++			`{"type":"response.output_text.delta","delta":"confidential-model-text"}`,
++			`{"type":"error","status":600,"status_code":429.5,"code":"confidentialIdentifier","error":{"type":"confidential-type","message":"Bearer sk-confidential https://example.invalid/private\nprivate"}}`,
++			failed,
++		} {
++			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
++		}
++	}
++	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"confidential-input","stream":true}`))
++	require.NoError(t, err)
++	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
++	request.Header.Set("Content-Type", "application/json")
++	response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
++	require.NoError(t, err)
++	body, err := io.ReadAll(response.Body)
++	require.NoError(t, err)
++	require.NoError(t, response.Body.Close())
++	assert.Equal(t, http.StatusOK, response.StatusCode)
++	assert.Contains(t, string(body), failed)
++	assert.Equal(t, int32(1), attempts.Load())
++	assertResponsesWSAccounting(t, fixture, []int{1000})
++	var log model.Log
++	require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
++	lines := warnings()
++	assert.Equal(t, 2, strings.Count(lines, "responses-http-billing | responses_failure "))
++	for _, secret := range []string{"confidential", "example.invalid", "private", "Bearer", fixture.token.Key, "upstream-first"} {
++		assert.NotContains(t, lines+log.Other+log.Content, secret)
++	}
++	model.FormatAdminLogs([]*model.Log{&log})
++	assert.Contains(t, log.Other, "stream_not_successful")
++	var other struct {
++		Admin struct {
++			Failures []common.RawMessage `json:"responses_failures"`
++		} `json:"admin_info"`
++		Stream map[string]any `json:"stream_status"`
++	}
++	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
++	assert.Equal(t, "failed", other.Stream["response_status"])
++	assert.Equal(t, "eof", other.Stream["end_reason"])
++	require.Len(t, other.Admin.Failures, 2)
++	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
++	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
++	userLogs, err := model.GetLogByTokenId(fixture.token.Id)
++	require.NoError(t, err)
++	require.Len(t, userLogs, 1)
++	assert.Contains(t, userLogs[0].Other, "stream_status")
++	assert.NotContains(t, userLogs[0].Other, "responses_failures")
++	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
++}
++
+ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name, code            string
+@@ -1800,6 +1956,7 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
+ 		{name: "after error", firstTerminalType: "error", firstTerminal: `{"type":"error","response_id":"first","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
++			warnings := captureResponsesWarnings(t)
+ 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+ 				for _, turn := range [][]string{
+ 					{`{"type":"response.created","response":{"id":"first","status":"in_progress"}}`, tc.firstTerminal},
+@@ -1828,6 +1985,7 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
+ 			require.Equal(t, "response.created", created["type"], "the late error must not reach the client or end the request: %v", created)
+ 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+ 			fixture.closeAndWait(t)
++			assert.NotContains(t, warnings(), "responses-ws-billing-ws-1 | responses_failure ")
+ 			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+ 		})
+ 	}
+diff --git a/relay/channel/openai/relay_responses.go b/relay/channel/openai/relay_responses.go
+index 825ff0abb8362225864a70d77e71ccba57c591b1..d34ba147d459dfb5ea54ac1c7172a59d63982dfc 100644
+--- a/relay/channel/openai/relay_responses.go
++++ b/relay/channel/openai/relay_responses.go
+@@ -88,6 +88,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+ 		if streamResponse.Response != nil {
+ 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
+ 		}
++		info.ObserveResponsesEvent(c, &streamResponse, common.StringToByteSlice(data), resp.StatusCode, false)
+ 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+ 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+ 			sr.Stop(err)
+diff --git a/relay/common/responses_diagnostics.go b/relay/common/responses_diagnostics.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7a3b0eff859761cfa1d4b5115b2e23c9a7fb07c
+--- /dev/null
++++ b/relay/common/responses_diagnostics.go
+@@ -0,0 +1,203 @@
++package common
++
++import (
++	"cmp"
++	"context"
++	"net/http"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/logger"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++)
++
++// ResponsesFailure is safe for the server log and the admin projection only.
++type ResponsesFailure struct {
++	Transport   string `json:"transport"`
++	ChannelID   int    `json:"channel_id"`
++	Attempt     int    `json:"attempt"`
++	HTTPStatus  int    `json:"http_status,omitempty"`
++	Event       string `json:"event"`
++	EventStatus int    `json:"event_status,omitempty"`
++	Code        string `json:"code,omitempty"`
++	ErrorType   string `json:"error_type,omitempty"`
++	Reason      string `json:"reason"`
++	HasOutput   bool   `json:"has_output"`
++	Rejected    bool   `json:"rejected,omitempty"`
++}
++
++func (s *StreamStatus) ResponsesFailures() []ResponsesFailure {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return slices.Clone(s.responsesFailures)
++}
++
++// ObserveResponsesEvent runs on the stream owner, after WebSocket attribution
++// and before any client-facing error defaults. A successful upgrade is HTTP 101.
++func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.ResponsesStreamResponse, raw []byte, httpStatus int, rejected bool) {
++	s := info.StreamStatus
++	if s == nil {
++		return
++	}
++	if !s.responsesOutput && responsesHasOutput(event, raw) {
++		s.responsesOutput = true
++	}
++	switch event.Type {
++	case "error", "response.error", "response.failed":
++	case "response.done", "response.completed", "response.incomplete":
++		var status string
++		if event.Response == nil || common.Unmarshal(event.Response.Status, &status) != nil || status != "failed" {
++			return
++		}
++	default:
++		return
++	}
++	failure := ResponsesFailure{
++		Transport: "sse", ChannelID: info.GetChannelID(), Attempt: info.RetryIndex + 1,
++		HTTPStatus: httpStatus, Event: event.Type, HasOutput: s.responsesOutput, Rejected: rejected,
++	}
++	if httpStatus == http.StatusSwitchingProtocols {
++		failure.Transport = "websocket"
++	}
++	failure.readError(raw)
++	// Some providers send both error and response.failed. Bound repeats per attempt.
++	s.mu.Lock()
++	if len(s.responsesFailures) >= 4 || slices.Contains(s.responsesFailures, failure) {
++		s.mu.Unlock()
++		return
++	}
++	s.responsesFailures = append(s.responsesFailures, failure)
++	s.mu.Unlock()
++	data, _ := common.Marshal(failure)
++	logger.LogWarn(ctx, common.LogText("responses_failure %s", data))
++}
++
++func responsesHasOutput(event *dto.ResponsesStreamResponse, raw []byte) bool {
++	switch event.Type {
++	case "response.output_text.delta", "response.refusal.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
++		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.mcp_call_arguments.delta",
++		"response.code_interpreter_call_code.delta", "response.audio.delta", "response.output_audio.delta", "response.audio_transcript.delta":
++		return event.Delta != ""
++	case "response.output_text.done", "response.reasoning_text.done", "response.reasoning_summary_text.done":
++		return event.Text != nil && *event.Text != ""
++	case "response.function_call_arguments.done", "response.mcp_call_arguments.done":
++		return event.Arguments != nil && *event.Arguments != ""
++	case "response.custom_tool_call_input.done":
++		return event.Input != nil && *event.Input != ""
++	case "response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.done":
++		return event.Part != nil && event.Part.Text != ""
++	case "response.image_generation_call.partial_image":
++		return ojson.GetBytesNoCopy(raw, "partial_image_b64").Str != ""
++	case "response.refusal.done":
++		return ojson.GetBytesNoCopy(raw, "refusal").Str != ""
++	case dto.ResponsesOutputTypeItemAdded, dto.ResponsesOutputTypeItemDone:
++		return event.Item != nil && responsesItemHasOutput(event.Item)
++	case "response.failed", "response.error", "error", "response.done", "response.completed", "response.incomplete":
++		if event.Response != nil {
++			for i := range event.Response.Output {
++				if responsesItemHasOutput(&event.Response.Output[i]) {
++					return true
++				}
++			}
++		}
++	}
++	return false
++}
++
++func responsesItemHasOutput(item *dto.ResponsesOutput) bool {
++	for _, part := range item.Content {
++		if part.Text != "" {
++			return true
++		}
++	}
++	for _, part := range item.Summary {
++		if part.Text != "" {
++			return true
++		}
++	}
++	if item.Result != "" {
++		return true
++	}
++	if !strings.HasSuffix(item.Type, "_call") {
++		return false
++	}
++	if item.Name != "" || item.Status == "completed" {
++		return true
++	}
++	for _, value := range []common.RawMessage{item.Arguments, item.Input, item.Action, item.Code} {
++		if len(value) != 0 && string(value) != `""` && string(value) != "null" {
++			return true
++		}
++	}
++	return false
++}
++
++func responsesErrorStatus(raw []byte, prefix string) int {
++	for _, field := range []string{"status", "status_code", "http_status", "http_status_code"} {
++		v := ojson.GetBytesNoCopy(raw, prefix+field)
++		text := cmp.Or(v.Str, v.Raw)
++		if len(text) != 3 {
++			continue
++		}
++		if n, err := strconv.Atoi(text); err == nil && n >= 400 && n <= 599 {
++			return n
++		}
++	}
++	return 0
++}
++
++func (f *ResponsesFailure) readError(raw []byte) {
++	// Never serialize a provider object. In particular, a plausible-looking
++	// identifier may itself be a key, user name, or fragment of model output.
++	var message string
++	for _, prefix := range []string{"response.error.", "error.", "response.", ""} {
++		if f.EventStatus == 0 {
++			f.EventStatus = responsesErrorStatus(raw, prefix)
++		}
++		if f.Code == "" {
++			f.Code = responsesErrorLabel(ojson.GetBytesNoCopy(raw, prefix+"code").Str)
++		}
++		if f.Code == "" {
++			f.Code = responsesErrorLabel(ojson.GetBytesNoCopy(raw, prefix+"error_code").Str)
++		}
++		if f.ErrorType == "" {
++			field := "type"
++			if prefix == "" || prefix == "response." {
++				field = "error_type"
++			}
++			f.ErrorType = responsesErrorLabel(ojson.GetBytesNoCopy(raw, prefix+field).Str)
++		}
++		if message == "" {
++			message = ojson.GetBytesNoCopy(raw, prefix+"message").Str
++		}
++	}
++	text := strings.ToLower(message[:min(len(message), 256)])
++	switch {
++	case strings.Contains(text, "rate limit"), strings.Contains(text, "too many requests"):
++		f.Reason = "rate_limit"
++	case strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
++		f.Reason = "timeout"
++	case strings.Contains(text, "overloaded"), strings.Contains(text, "capacity"):
++		f.Reason = "overloaded"
++	case strings.Contains(text, "context length"), strings.Contains(text, "context window"):
++		f.Reason = "context_limit"
++	default:
++		f.Reason = cmp.Or(f.Code, f.ErrorType, "upstream_failure")
++	}
++}
++
++func responsesErrorLabel(value string) string {
++	switch value {
++	case "invalid_request_error", "invalid_input", "invalid_value", "invalid_api_key", "authentication_error", "permission_denied", "permission_error",
++		"rate_limit_error", "rate_limit_exceeded", "rate_limit", "too_many_requests", "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
++		"context_length_exceeded", "content_filter", "content_policy_violation", "model_not_found", "unsupported_parameter",
++		"previous_response_not_found", "response_not_found", "response_not_active", "response_already_completed",
++		"server_error", "internal_server_error", "internal_error", "api_error", "upstream_error", "overloaded_error",
++		"service_unavailable", "server_overloaded", "timeout", "request_timeout", "upstream_timeout", "gateway_timeout", "bad_gateway", "upstream_failure":
++		return strings.Clone(value)
++	}
++	return ""
++}
+diff --git a/relay/common/stream_status.go b/relay/common/stream_status.go
+index 500f694392672f032468e36a4f22bf9e9705916d..9c1c61d998548140636a1064cd4e9be4eaa5e658 100644
+--- a/relay/common/stream_status.go
++++ b/relay/common/stream_status.go
+@@ -56,6 +56,10 @@ type StreamStatus struct {
+ 	incompleteReason string
+ 	expectsTerminal  bool
+ 
++	// Diagnostic state only. Never included in OutcomeSnapshot or Summary.
++	responsesOutput   bool
++	responsesFailures []ResponsesFailure
++
+ 	// noEvent records that the upstream ended the stream without a single data
+ 	// event; nonEventText keeps the start of what it sent instead, and
+ 	// noEventWritten the size of the client response at that point.
+diff --git a/relay/responses_websocket.go b/relay/responses_websocket.go
+index 73f65dd021abb9fbfbd1422ac00fec018812e653..267076363b4271d72a5d950904f259b25027b227 100644
+--- a/relay/responses_websocket.go
++++ b/relay/responses_websocket.go
+@@ -569,6 +569,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+ 						}
+ 						continue
+ 					}
++					// A nested response ID can disagree with the error envelope. Leave
++					// forwarding unchanged but don't attribute it to this generation.
++					if event.responsesWSIdentity.compatible(eventID) && (responseID == "" || eventResponseID == "" || eventResponseID == responseID) {
++						info.ObserveResponsesEvent(c, &event.ResponsesStreamResponse, incoming.body, http.StatusSwitchingProtocols, !accepted)
++					}
+ 					if accepted {
+ 						if rejection.Error != nil {
+ 							code := ""
+@@ -612,6 +617,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
+ 					if eventResponseID != "" {
+ 						responseID = eventResponseID
+ 					}
++					if event.responsesWSIdentity.compatible(eventID) && (event.EventID == "" || !s.isObsoleteEvent("", event.EventID, nil)) {
++						info.ObserveResponsesEvent(c, &event.ResponsesStreamResponse, incoming.body, http.StatusSwitchingProtocols, false)
++					}
+ 				}
+ 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+ 			}
+diff --git a/service/log_info_generate.go b/service/log_info_generate.go
+index e338b0f7eefad8d965872caa5f7826aec68e43bb..6265f5343048a6e6bd9fb167e2f3a83edb43907b 100644
+--- a/service/log_info_generate.go
++++ b/service/log_info_generate.go
+@@ -172,6 +172,9 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
+ 		return
+ 	}
+ 	ss := relayInfo.StreamStatus
++	if failures := ss.ResponsesFailures(); len(failures) > 0 {
++		other.SetAdmin("responses_failures", failures)
++	}
+ 	status := "ok"
+ 	emptyFailure := ss.EndedWithoutEvent()
+ 	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() || emptyFailure {

@@ -1,5 +1,5 @@
 diff --git a/controller/responses_websocket_test.go b/controller/responses_websocket_test.go
-index 7155bd0b90a998096e918a11c0294f6e24008aa0..1439a3d8c31c074941d8d2e1449205a06b10eb25 100644
+index cb309cb398c656b4c5146e0c11b088919543530f..698b907e1d52f6f8c3ae737fc79cc1503c9d7477 100644
 --- a/controller/responses_websocket_test.go
 +++ b/controller/responses_websocket_test.go
 @@ -40,6 +40,7 @@ var responsesWSTestUserSequence atomic.Int64
