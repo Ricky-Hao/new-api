@@ -4,7 +4,7 @@
   "base": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
   "application": {
     "ref": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
-    "branch": "upstream-65e80c796"
+    "branch": "upstream-65e80c796-patchset-2"
   },
   "patches": [
     {
@@ -33,6 +33,28 @@
         "service/log_info_generate.go"
       ],
       "tests": "patches/responses-failure-logs/tests.json"
+    },
+    {
+      "id": "responses-sse-retry",
+      "status": "local",
+      "depends_on": ["responses-failure-logs"],
+      "patch": "patches/responses-sse-retry/changes.patch",
+      "paths": [
+        ".env.example",
+        "controller/relay.go",
+        "controller/responses_websocket_test.go",
+        "relay/channel/openai/relay_responses.go",
+        "relay/channel/openai/relay_responses_billing_test.go",
+        "relay/channel/openai/responses_sse_retry.go",
+        "relay/common/relay_info.go",
+        "relay/common/responses_diagnostics.go",
+        "relay/helper/common.go",
+        "relay/helper/stream_scanner.go",
+        "relay/responses_handler.go",
+        "service/log_info_generate.go",
+        "service/request_policy.go"
+      ],
+      "tests": "patches/responses-sse-retry/tests.json"
     }
   ]
 }

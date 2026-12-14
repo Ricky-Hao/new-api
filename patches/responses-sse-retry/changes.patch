@@ -1,0 +1,1030 @@
+diff --git a/.env.example b/.env.example
+index e179360bfe7f27e16271e431158f4b50e77ce481..ee414b5c57164409c1c4f7b953a8dc7ed24f1e02 100644
+--- a/.env.example
++++ b/.env.example
+@@ -86,6 +86,8 @@
+ # RELAY_RESPONSE_HEADER_TIMEOUT=1800
+ # 流模式无响应超时时间，单位秒，如果出现空补全可以尝试改为更大值
+ # STREAMING_TIMEOUT=300
++# 原生 Responses SSE 在没有输出、用量或已交付事件时，允许原因未知的 response.failed 按 500 的重试策略重选渠道。默认关闭。
++# RESPONSES_SSE_RETRY_UNKNOWN=false
+ 
+ # TLS / HTTP 跳过验证设置
+ # TLS_INSECURE_SKIP_VERIFY=false
+diff --git a/controller/relay.go b/controller/relay.go
+index ed1038e9c65487e26cddc986e227717219e8b50d..c9d01ea46ad43a959be1ec2e470e504117872ab4 100644
+--- a/controller/relay.go
++++ b/controller/relay.go
+@@ -198,6 +198,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 	}
+ 	relayInfo.RetryIndex = 0
+ 	relayInfo.LastError = nil
++	if relayFormat == types.RelayFormatOpenAIResponses && relayInfo.IsStream && c.Request.Method == http.MethodPost &&
++		relayInfo.RelayMode == relayconstant.RelayModeResponses && !c.Writer.Written() {
++		relayInfo.ResponsesSSERetry = &relaycommon.ResponsesSSERetry{}
++		defer func() {
++			if len(relayInfo.ResponsesSSERetry.History) > 0 {
++				policy := service.RequestPolicy(c)
++				logger.LogInfo(c, common.LogText("responses_sse_result attempts=%d success=%t", policy.Attempts, policy.Successful))
++			}
++		}()
++	}
+ 
+ 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+ 		relayInfo.StreamStatus = nil
+@@ -227,6 +237,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 			break
+ 		}
+ 		c.Request.Body = io.NopCloser(bodyStorage)
++		if retry := relayInfo.ResponsesSSERetry; retry != nil {
++			retry.Attempt = service.RequestPolicy(c).Attempts
++			retry.Remaining = common.RetryTimes - retryParam.GetRetry()
++			retry.Malformed = false
++			retry.Retry = false
++		}
+ 
+ 		// The request plugins' reply checks read the answer this attempt
+ 		// writes; without a reply instance nothing changes.
+@@ -242,6 +258,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+ 			newAPIError = relayHandler(c, relayInfo)
+ 		}
+ 		finishReply()
++		if retry := relayInfo.ResponsesSSERetry; retry != nil && retry.Retry && newAPIError == nil {
++			// Only an uncommitted SSE prefix can reach here. No channel error
++			// processing: a policy status is not an upstream HTTP response.
++			if c.Request.Context().Err() != nil {
++				newAPIError = types.NewError(c.Request.Context().Err(), types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
++				break
++			}
++			relayInfo.DiscardResponsesSSE()
++			c.Set(common.UpstreamRequestIdKey, "")
++			continue
++		}
+ 
+ 		if newAPIError == nil {
+ 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
+diff --git a/controller/responses_websocket_test.go b/controller/responses_websocket_test.go
+index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d2500b27eb7 100644
+--- a/controller/responses_websocket_test.go
++++ b/controller/responses_websocket_test.go
+@@ -18,6 +18,7 @@ import (
+ 
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/constant"
++	hostdto "github.com/QuantumNous/new-api/dto"
+ 	"github.com/QuantumNous/new-api/i18n"
+ 	"github.com/QuantumNous/new-api/middleware"
+ 	"github.com/QuantumNous/new-api/model"
+@@ -27,6 +28,7 @@ import (
+ 	"github.com/QuantumNous/new-api/service"
+ 	"github.com/QuantumNous/new-api/setting"
+ 	"github.com/QuantumNous/new-api/setting/config"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
+ 	"github.com/alicebob/miniredis/v2"
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/go-redis/redis/v8"
+@@ -276,6 +278,7 @@ func TestResponsesWSRequestRunnerSharesRedisSuccessLimitWithHTTP(t *testing.T) {
+ }
+ 
+ type responsesWSBillingTest struct {
++	beforeRelay  func(*gin.Context)
+ 	httpUpstream http.HandlerFunc
+ 	httpDone     chan struct{}
+ 	user         *model.User
+@@ -413,6 +416,9 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
+ 	engine.POST("/v1/responses", middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+ 		defer func() { fixture.httpDone <- struct{}{} }()
+ 		c.Set(common.RequestIdKey, "responses-http-billing")
++		if fixture.beforeRelay != nil {
++			fixture.beforeRelay(c)
++		}
+ 		Relay(c, types.RelayFormatOpenAIResponses)
+ 	})
+ 	gateway := httptest.NewServer(engine)
+@@ -1637,6 +1643,178 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+ 	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
+ }
+ 
++func TestResponsesSSERetry(t *testing.T) {
++	const created = `{"type":"response.created","response":{"id":"old","status":"in_progress","output":[],"usage":null}}`
++	const progress = `{"type":"response.in_progress","response":{"id":"old","status":"in_progress"}}`
++	const unknown = `{"type":"response.failed","response":{"id":"old","status":"failed","output":[],"usage":null,"error":{"code":"opaque_vendor_fault","type":"private-marker","message":"private-marker"}}}`
++	const explicit = `{"type":"response.failed","response":{"status":"failed","error":{"http_status_code":"503"}}}`
++	const success = `{"type":"response.created","response":{"id":"new","status":"in_progress"}}`
++	const delta = `{"type":"response.output_text.delta","delta":"hello"}`
++	const completed = `{"type":"response.completed","response":{"id":"new","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
++	for _, tc := range []struct {
++		name, enable, prefix, failure, decision string
++		requests                                int
++	}{
++		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", 2},
++		{"off", "", created, unknown, "unknown_disabled", 1},
++		{"exhaust", "true", created, unknown, "attempt_budget_exhausted", 4},
++		{"strict", "true", created, unknown, "strict_session", 1},
++		{"pinned", "true", "", explicit, "pinned_channel", 1},
++		{"policy", "true", "", unknown, "status_not_retryable", 1},
++		{"explicit", "false", "", explicit, "retry_status_matched", 2},
++		{"category", "false", "", `{"type":"error","code":"server_error"}`, "retry_status_matched", 2},
++		{"excluded", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":524,"type":"server_error"}}}`, "system_retry_exclusion", 1},
++		{"code-exclusion", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bad_response_body"}}}`, "", 1},
++		{"conflict", "true", "", `{"type":"response.failed","status":504,"response":{"status":"failed","error":{"status":500}}}`, "", 1},
++		{"business", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":500,"code":"invalid_argument"}}}`, "", 1},
++		{"policy-block", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"type":"prompt_blocked"}}}`, "", 1},
++		{"context", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"message":"Maximum context length exceeded"}}}`, "", 1},
++		{"delivered", "true", created + "\n" + delta, explicit, "", 1},
++		{"tool", "true", `{"type":"response.function_call_arguments.delta","delta":"{}"}`, unknown, "", 1},
++		{"reasoning", "true", `{"type":"response.reasoning_text.delta","delta":"thinking"}`, unknown, "", 1},
++		{"image", "true", `{"type":"response.image_generation_call.in_progress"}`, unknown, "", 1},
++		{"terminal-tool", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"function_call","status":"in_progress"}]}}`, "", 1},
++		{"usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`, "", 1},
++		{"vendor-usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"server_tool_use":{"web_search_requests":1}}}}`, "", 1},
++		{"terminal-image", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"image_generation_call","result":"image"}]}}`, "", 1},
++		{"terminal-reasoning", "true", "", `{"type":"response.failed","response":{"status":"failed","reasoning":{"encrypted_content":"sealed"}}}`, "", 1},
++		{"incomplete", "true", created, `{"type":"response.incomplete","response":{"status":"incomplete"}}`, "", 1},
++		{"invalid", "true", "", `{"type":"response.failed"}`, "", 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", tc.enable)
++			previous, ranges := common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges
++			common.RetryTimes = 3
++			t.Cleanup(func() { common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges = previous, ranges })
++			if tc.name == "policy" {
++				require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("503"))
++			}
++			warnings := captureResponsesWarnings(t)
++			expression, charge := `tier("request", fixed(0.002))`, 1000
++			if tc.name == "terminal-image" {
++				// One completed image on a failed response is still billable.
++				previousPrice := operation_setting.GetToolPrice(dto.BuildInToolImageGeneration)
++				operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, 2)
++				t.Cleanup(func() { operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, previousPrice) })
++				charge += 1000
++			}
++			if tc.name == "recover" || tc.name == "exhaust" {
++				expression = `tier("input", p * 2)`
++				if tc.name == "exhaust" {
++					charge = 0
++				}
++			}
++			fixture := newResponsesWSBillingTest(t, expression, nil)
++			fixture.beforeRelay = func(c *gin.Context) {
++				switch tc.name {
++				case "strict":
++					c.Set("channel_affinity_skip_retry_on_failure", true)
++				case "pinned":
++					service.GetChannelConstraints(c).AddPin(hostdto.ChannelPin{ChannelId: fixture.channel.Id, RetryMode: hostdto.PinRetrySingleAttempt})
++				}
++			}
++			failed := strings.Split(strings.TrimPrefix(tc.prefix+"\n"+tc.failure, "\n"), "\n")
++			succeeded := []string{success, delta, completed}
++			outputReceived := make(chan struct{})
++			var attempts atomic.Int32
++			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Content-Type", "text/event-stream")
++				events := failed
++				attempt := attempts.Add(1)
++				if attempt > 1 && tc.name != "exhaust" {
++					events = succeeded
++				}
++				for _, event := range events {
++					if tc.name == "exhaust" {
++						event = strings.ReplaceAll(event, `"old"`, fmt.Sprintf(`"try-%d"`, attempt))
++					}
++					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
++					if tc.name == "recover" && event == delta {
++						// Completion is unavailable until the client sees the first output.
++						w.(http.Flusher).Flush()
++						select {
++						case <-outputReceived:
++						case <-r.Context().Done():
++							return
++						case <-time.After(3 * time.Second):
++							t.Error("output was held until completion")
++							return
++						}
++					}
++				}
++			}
++			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
++			require.NoError(t, err)
++			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
++			request.Header.Set("Content-Type", "application/json")
++			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
++			require.NoError(t, err)
++			var body strings.Builder
++			scanner := bufio.NewScanner(response.Body)
++			for scanner.Scan() {
++				body.WriteString(scanner.Text() + "\n")
++				if tc.name == "recover" && scanner.Text() == "data: "+delta {
++					close(outputReceived)
++				}
++			}
++			require.NoError(t, scanner.Err())
++			require.NoError(t, response.Body.Close())
++			require.Equal(t, http.StatusOK, response.StatusCode)
++			require.Equal(t, int32(tc.requests), attempts.Load())
++			want := failed
++			if tc.requests == 2 {
++				want = succeeded
++			}
++			var expected strings.Builder
++			for _, data := range want {
++				var event dto.ResponsesStreamResponse
++				require.NoError(t, common.UnmarshalJsonStr(data, &event))
++				fmt.Fprintf(&expected, "event: %s\ndata: %s\n\n", event.Type, data)
++			}
++			wantBody := expected.String()
++			if tc.name == "exhaust" {
++				wantBody = strings.ReplaceAll(wantBody, `"old"`, `"try-4"`)
++			}
++			assert.Equal(t, wantBody, body.String())
++			assertResponsesWSAccounting(t, fixture, []int{charge})
++			var log model.Log
++			require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
++			lines := warnings()
++			assert.NotContains(t, lines+log.Other+log.Content, "private-marker")
++			assert.NotContains(t, lines+log.Other+log.Content, "opaque_vendor_fault")
++			if tc.decision != "" {
++				assert.Contains(t, log.Other, tc.decision)
++			}
++			if tc.requests == 2 {
++				assert.Contains(t, log.Other, "request_completed")
++				assert.Equal(t, 1000, log.PromptTokens)
++				assert.Equal(t, 1, log.CompletionTokens)
++				assert.Contains(t, log.Other, "responses_failures")
++				assert.Contains(t, lines, "responses_failure ")
++				assert.Contains(t, lines, `"attempt":1`)
++				assert.Contains(t, lines, `"http_status":200`)
++			}
++			if tc.name == "recover" || tc.name == "exhaust" {
++				assert.Contains(t, log.Other, `"policy_status":500`)
++				assert.NotContains(t, lines+log.Other, `"event_status"`)
++				assert.NotContains(t, log.Other, `"status":500`)
++				assert.NotContains(t, log.Other, "disable_requested")
++				assert.Contains(t, lines, "responses_sse_retry ")
++				userLogs, err := model.GetLogByTokenId(fixture.token.Id)
++				require.NoError(t, err)
++				require.Len(t, userLogs, 1)
++				assert.NotContains(t, userLogs[0].Other, "responses_failures")
++				assert.NotContains(t, userLogs[0].Other, "policy_status")
++			}
++			if tc.name == "exhaust" {
++				assert.Equal(t, 4, strings.Count(lines, "responses_failure "))
++				assert.Contains(t, lines, `"attempt":4`)
++				assert.Contains(t, log.Other, "stream_not_successful")
++			}
++		})
++	}
++}
++
+ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name, code            string
+diff --git a/relay/channel/openai/relay_responses.go b/relay/channel/openai/relay_responses.go
+index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d11c0bc05d 100644
+--- a/relay/channel/openai/relay_responses.go
++++ b/relay/channel/openai/relay_responses.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"time"
+ 
+ 	"github.com/QuantumNous/new-api/common"
+ 	"github.com/QuantumNous/new-api/constant"
+@@ -75,12 +76,23 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+ 	defer service.CloseResponseBodyGracefully(resp)
+ 
+ 	accumulator := service.NewResponsesUsageAccumulator(info)
++	prefix := responsesSSEPrefix{accumulator: accumulator}
++	var options []helper.StreamScannerOption
++	if info.ResponsesSSERetry != nil && resp.StatusCode == http.StatusOK && common.RetryTimes > 0 &&
++		resp.Header.Get("X-Codex-Turn-State") == "" && resp.Header.Get("X-Reasoning-Included") == "" {
++		prefix.open = true
++		options = append(options, helper.WithStreamPrefixTimeout(30*time.Second, func() error { return prefix.flush(c) }))
++	}
+ 
+ 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+ 
+ 		// 检查当前数据是否包含 completed 状态和 usage 信息
+ 		var streamResponse dto.ResponsesStreamResponse
+ 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
++			if writeErr := prefix.flush(c); writeErr != nil {
++				sr.Stop(writeErr)
++				return
++			}
+ 			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
+ 			sr.Error(err)
+ 			return
+@@ -89,7 +101,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+ 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
+ 		}
+ 		info.ObserveResponsesEvent(c, &streamResponse, common.StringToByteSlice(data), resp.StatusCode, false)
++		if prefix.open && prefix.hold(&streamResponse, data) {
++			return
++		}
++		var writeErr error
++		if prefix.open {
++			writeErr = prefix.flush(c)
++		}
+ 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
++		if writeErr != nil {
++			sr.Stop(writeErr)
++			return
++		}
+ 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+ 			sr.Stop(err)
+ 			return
+@@ -98,7 +121,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+ 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+ 			sr.Done()
+ 		}
+-	})
++	}, options...)
++
++	// All scanner and heartbeat writes have joined. Only a clean end with a
++	// single, explicit failure and no committed events can discard the prefix.
++	if prefix.open && prefix.failure && !info.ResponsesSSERetry.Malformed && prefix.shouldRetry(c, info) {
++		info.ResponsesSSERetry.Retry = true
++		return nil, nil
++	}
++	if err := prefix.flush(c); err != nil {
++		info.StreamStatus.RecordError(err.Error())
++	}
+ 
+ 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+ 	info.StreamStatus.RequireTerminal()
+diff --git a/relay/channel/openai/relay_responses_billing_test.go b/relay/channel/openai/relay_responses_billing_test.go
+index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad2dc4cf38 100644
+--- a/relay/channel/openai/relay_responses_billing_test.go
++++ b/relay/channel/openai/relay_responses_billing_test.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/QuantumNous/new-api/constant"
+ 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+ 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
++	"github.com/QuantumNous/new-api/relay/helper"
+ 	"github.com/QuantumNous/new-api/relaykit/dto"
+ 	"github.com/QuantumNous/new-api/relaykit/types"
+ 	"github.com/QuantumNous/new-api/service"
+@@ -65,6 +66,7 @@ type responsesLifecycleWriter struct {
+ 	waitForCleanup    bool
+ 	failWrite         int
+ 	writeErr          error
++	writeFailed       chan struct{}
+ 	flushErr          error
+ 	writes            int
+ 	needle            string
+@@ -73,6 +75,9 @@ type responsesLifecycleWriter struct {
+ func (w *responsesLifecycleWriter) Write(p []byte) (int, error) {
+ 	w.writes++
+ 	if w.writes == w.failWrite {
++		if w.writeFailed != nil {
++			close(w.writeFailed)
++		}
+ 		return 0, w.writeErr
+ 	}
+ 	n, err := w.ResponseRecorder.Write(p)
+@@ -221,6 +226,72 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
+ 	}
+ }
+ 
++func TestResponsesSSERetryStreamBoundaries(t *testing.T) {
++	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
++	common.RetryTimes, constant.StreamingTimeout = 3, 5
++	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
++	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
++	const created = `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n"
++	const failed = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
++	for _, tc := range []struct {
++		name, data string
++	}{
++		{"empty", ""}, {"init-only", created}, {"cancelled", created + failed},
++		{"malformed", "data: broken\n\n" + failed}, {"frame-limit", strings.Repeat(created, 8) + failed},
++		{"invalid-stream", "not an SSE field\n\n" + failed},
++		{"write-error", created + `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + failed},
++		{"ping-error", created + failed},
++		{"extra-event", failed + created}, {"heartbeat", created + failed},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			writer := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder()}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			c, _ := gin.CreateTestContext(writer)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
++			switch tc.name {
++			case "cancelled":
++				cancel()
++			case "write-error":
++				writer.failWrite, writer.writeErr = 1, io.ErrClosedPipe
++			case "ping-error":
++				writer.failWrite, writer.writeErr, writer.writeFailed = 1, io.ErrClosedPipe, make(chan struct{})
++				stop := helper.StartStreamKeepAlive(c, time.Millisecond)
++				defer stop()
++				select {
++				case <-writer.writeFailed:
++				case <-time.After(time.Second):
++					t.Fatal("keepalive did not write")
++				}
++				stop()
++			case "heartbeat":
++				require.NoError(t, helper.PingData(c))
++			}
++			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
++				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 3}}
++			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.data))}
++			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
++			require.Nil(t, apiErr)
++			assert.Equal(t, tc.name == "heartbeat", info.ResponsesSSERetry.Retry)
++			switch tc.name {
++			case "empty":
++				assert.True(t, info.StreamStatus.EndedWithoutEvent())
++			case "heartbeat":
++				assert.Equal(t, ": PING\n\n", writer.Body.String())
++				assert.Nil(t, usage)
++			case "write-error":
++				assert.True(t, info.StreamStatus.HasErrors())
++			case "init-only":
++				assert.Contains(t, writer.Body.String(), "event: response.created")
++			case "cancelled":
++				assert.Empty(t, writer.Body.String())
++			default:
++				assert.Contains(t, writer.Body.String(), "event: response.failed")
++			}
++		})
++	}
++}
++
+ func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	operation_setting.SetToolPriceForTest("priced_fn", 5.0)
+diff --git a/relay/channel/openai/responses_sse_retry.go b/relay/channel/openai/responses_sse_retry.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8003cbae2
+--- /dev/null
++++ b/relay/channel/openai/responses_sse_retry.go
+@@ -0,0 +1,317 @@
++package openai
++
++import (
++	"errors"
++	"net/http"
++	"strconv"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/logger"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/QuantumNous/new-api/relay/helper"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++	"github.com/QuantumNous/new-api/relaykit/types"
++	"github.com/QuantumNous/new-api/service"
++	"github.com/QuantumNous/new-api/setting/operation_setting"
++	"github.com/gin-gonic/gin"
++)
++
++type responsesSSEFrame struct {
++	event *dto.ResponsesStreamResponse
++	data  string
++}
++
++// Only the scanner's data owner touches the prefix until the scanner joins.
++// Delay accounting too: observing even a failed terminal can change vendor
++// tool counters, image counts and the response model on the shared RelayInfo.
++type responsesSSEPrefix struct {
++	accumulator    *service.ResponsesUsageAccumulator
++	open, failure  bool
++	frames         []responsesSSEFrame
++	bytes          int
++	id             string
++	eventStatus    int
++	categoryStatus int
++}
++
++func (p *responsesSSEPrefix) flush(c *gin.Context) error {
++	p.open = false
++	var err error
++	for _, frame := range p.frames {
++		p.accumulator.Observe(frame.event, common.StringToByteSlice(frame.data))
++		if err == nil {
++			err = helper.ResponseChunkData(c, *frame.event, frame.data)
++		}
++	}
++	p.frames = nil
++	return err
++}
++
++func (p *responsesSSEPrefix) hold(event *dto.ResponsesStreamResponse, data string) bool {
++	if p.failure || len(p.frames) >= 8 || len(data) > (64<<10)-p.bytes {
++		return false
++	}
++	var status string
++	if r := event.Response; r != nil {
++		if len(r.Status) != 0 && common.Unmarshal(r.Status, &status) != nil {
++			return false
++		}
++		if len(r.Output) > 0 || r.IncompleteDetails != nil || (p.id != "" && r.ID != "" && p.id != r.ID) {
++			return false
++		}
++		if r.ID != "" {
++			p.id = r.ID
++		}
++	}
++	switch event.Type {
++	case "response.created", "response.in_progress", "response.queued":
++		if event.Response == nil || (status != "" && status != "queued" && status != "in_progress") {
++			return false
++		}
++	case "response.failed", "response.done", "response.completed":
++		if event.Response == nil {
++			return false
++		}
++		if status != "failed" && !(event.Type == "response.failed" && status == "" && event.Response.Error != nil) {
++			return false
++		}
++		p.failure = true
++	case "error", "response.error":
++		if status != "" && status != "failed" {
++			return false
++		}
++		p.failure = true
++	default:
++		return false
++	}
++	// Inspect the original envelope. DTOs can drop vendor fields, and the
++	// diagnostic allowlist deliberately hides untrusted codes and types.
++	var raw map[string]any
++	if common.UnmarshalJsonStr(data, &raw) != nil || !p.safeEnvelope(raw, false) {
++		return false
++	}
++	p.frames = append(p.frames, responsesSSEFrame{event, data})
++	p.bytes += len(data)
++	return true
++}
++
++// Only metadata, request settings, empty output and zero-valued usage can
++// precede a replay. In particular, even an unfinished output item counts.
++func (p *responsesSSEPrefix) safeEnvelope(fields map[string]any, response bool) bool {
++	for key, value := range fields {
++		if value == nil {
++			continue
++		}
++		switch key {
++		case "response":
++			r, ok := value.(map[string]any)
++			if response || !ok || !p.safeEnvelope(r, true) {
++				return false
++			}
++		case "output":
++			if items, ok := value.([]any); !ok || len(items) != 0 {
++				return false
++			}
++		case "usage":
++			if !zeroResponsesUsage(value) {
++				return false
++			}
++		case "error":
++			err, ok := value.(map[string]any)
++			if !p.failure || !ok || !p.safeError(err, true) {
++				return false
++			}
++		case "response_id":
++			if id, ok := value.(string); !ok || p.id != "" && p.id != id {
++				return false
++			}
++		case "type", "sequence_number", "event_id", "id", "object", "created_at", "completed_at", "model", "obfuscation", "status":
++		case "status_code", "http_status", "http_status_code", "code", "error_code", "error_type", "message", "param":
++			if !p.failure {
++				return false
++			}
++		case "reasoning", "text":
++			config, ok := value.(map[string]any)
++			if !response || !ok {
++				return false
++			}
++			for k, v := range config {
++				switch k {
++				case "effort", "verbosity", "format", "generate_summary":
++				case "summary":
++					if v != nil && v != "auto" && v != "concise" && v != "detailed" {
++						return false
++					}
++				default:
++					return false
++				}
++			}
++		case "background":
++			if value != false {
++				return false
++			}
++		case "conversation", "instructions", "max_output_tokens", "max_tool_calls", "metadata", "parallel_tool_calls",
++			"previous_response_id", "prompt", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "service_tier",
++			"store", "temperature", "tool_choice", "tools", "top_logprobs", "top_p", "truncation", "user", "context_management":
++			if !response {
++				return false
++			}
++		default:
++			return false
++		}
++	}
++	return !p.failure || p.safeError(fields, false)
++}
++
++func zeroResponsesUsage(value any) bool {
++	switch v := value.(type) {
++	case nil:
++		return true
++	case float64:
++		return v == 0
++	case map[string]any:
++		for _, field := range v {
++			if !zeroResponsesUsage(field) {
++				return false
++			}
++		}
++		return true
++	}
++	return false
++}
++
++var responsesErrorSeparators = strings.NewReplacer(" ", "_", "-", "_", ".", "_")
++
++func (p *responsesSSEPrefix) safeError(fields map[string]any, nested bool) bool {
++	for key, value := range fields {
++		if value == nil {
++			continue
++		}
++		switch key {
++		case "param":
++			if value != "" {
++				return false
++			}
++		case "type":
++			if !nested {
++				continue
++			}
++		case "code", "error_code", "error_type", "message":
++		case "status", "status_code", "http_status", "http_status_code":
++			if key == "status" && !nested && value == "failed" {
++				continue
++			}
++			var status int
++			switch v := value.(type) {
++			case string:
++				if len(v) == 3 {
++					status, _ = strconv.Atoi(v)
++				}
++			case float64:
++				if v >= 400 && v <= 599 && v == float64(int(v)) {
++					status = int(v)
++				}
++			}
++			if status < 400 || status > 599 || p.eventStatus != 0 && p.eventStatus != status {
++				return false
++			}
++			p.eventStatus = status
++			continue
++		default:
++			if nested {
++				return false
++			}
++			continue
++		}
++		text, ok := value.(string)
++		if !ok {
++			return false
++		}
++		label := strings.ToLower(strings.TrimSpace(text))
++		label = responsesErrorSeparators.Replace(label)
++		if operation_setting.IsAlwaysSkipRetryCode(types.ErrorCode(label)) {
++			return false
++		}
++		for _, blocked := range []string{
++			"invalid", "unsupported", "not_supported", "argument", "parameter", "bad_request", "unprocessable", "validation",
++			"context_length", "context_window", "context_limit", "context_size", "too_long", "too_large", "too_small", "too_many_tokens", "token_limit", "max_tokens", "max_output_tokens",
++			"policy", "safety", "sensitive", "content_filter", "moderation", "blocked", "violation", "quota", "billing", "permission", "auth", "denied",
++			"not_found", "not_active", "already_completed", "cancel", "incomplete", "malformed", "bad_image", "image_parse", "empty_image", "参数", "上下文", "内容审核", "敏感词",
++		} {
++			if strings.Contains(label, blocked) {
++				return false
++			}
++		}
++		if key == "message" {
++			continue
++		}
++		var status int
++		switch label {
++		case "server_error", "internal_server_error", "internal_error", "api_error", "upstream_error":
++			status = 500
++		case "rate_limit_error", "rate_limit_exceeded", "rate_limit", "too_many_requests":
++			status = 429
++		case "overloaded_error", "service_unavailable", "server_overloaded":
++			status = 503
++		case "bad_gateway":
++			status = 502
++		case "request_timeout":
++			status = 408
++		case "timeout", "upstream_timeout", "gateway_timeout":
++			status = 504
++		default:
++			if n, err := strconv.Atoi(label); err == nil && n >= 400 && n <= 599 {
++				status = n
++			}
++		}
++		if status != 0 && status != 500 && p.categoryStatus != 0 && p.categoryStatus != 500 && status != p.categoryStatus {
++			return false
++		}
++		if status != 0 && (p.categoryStatus == 0 || status != 500) {
++			p.categoryStatus = status
++		}
++	}
++	return true
++}
++
++func (p *responsesSSEPrefix) shouldRetry(c *gin.Context, info *relaycommon.RelayInfo) bool {
++	stream := info.StreamStatus
++	failures := stream.ResponsesFailures()
++	if len(failures) != 1 || failures[0].HasOutput || failures[0].EventStatus != p.eventStatus ||
++		stream.HasErrors() || c.Request.Context().Err() != nil || c.GetBool("stream_ping_failed") ||
++		(stream.EndReason != relaycommon.StreamEndReasonEOF && stream.EndReason != relaycommon.StreamEndReasonDone) {
++		return false
++	}
++	failure := failures[0]
++	status, basis := p.eventStatus, "event_status"
++	if status != 0 && operation_setting.IsAlwaysSkipRetryStatusCode(p.categoryStatus) {
++		return false
++	}
++	if status == 0 {
++		status, basis = p.categoryStatus, "error_category"
++	}
++	if status == 0 {
++		if failure.Event != "response.failed" {
++			return false
++		}
++		basis = "unknown_disabled"
++		if common.GetEnvOrDefaultBool("RESPONSES_SSE_RETRY_UNKNOWN", false) {
++			status, basis = http.StatusInternalServerError, "unknown_fallback"
++		}
++	}
++	decision := service.PolicyDecision{Action: "stop", Reason: "unknown_disabled", Source: "system"}
++	if status != 0 {
++		// The synthetic error is local to the policy query. Never pass it to
++		// channel health, error logs, plugins or the downstream error path.
++		probe := types.NewErrorWithStatusCode(errors.New("Responses SSE failure"), types.ErrorCodeBadResponseStatusCode, status)
++		decision = service.DecideRelayRetry(c, probe, info.ResponsesSSERetry.Remaining)
++	}
++	service.RequestPolicy(c).AddEvent(service.PolicyEvent{
++		ChannelID: failure.ChannelID, Status: failure.EventStatus, PolicyStatus: status, PolicyBasis: basis,
++		ErrorSource: "upstream", Decision: decision, Health: "unchanged",
++	})
++	logger.LogWarn(c, common.LogText("responses_sse_retry attempt=%d channel_id=%d policy_basis=%s policy_status=%d action=%s reason=%s",
++		failure.Attempt, failure.ChannelID, basis, status, decision.Action, decision.Reason))
++	return decision.Action == "retry"
++}
+diff --git a/relay/common/relay_info.go b/relay/common/relay_info.go
+index 8559d06db33562068673c929340e546e3ec76414..b3130527c32a4196c56126464c3fb98ba12ca315 100644
+--- a/relay/common/relay_info.go
++++ b/relay/common/relay_info.go
+@@ -160,6 +160,7 @@ type RelayInfo struct {
+ 	IsClaudeBetaQuery                     bool // /v1/messages?beta=true
+ 	IsChannelTest                         bool // channel test request
+ 	RetryIndex                            int
++	ResponsesSSERetry                     *ResponsesSSERetry
+ 	LastError                             *types.NewAPIError
+ 	RuntimeHeadersOverride                map[string]any
+ 	UseRuntimeHeadersOverride             bool
+@@ -1017,6 +1018,29 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
+ 	return options
+ }
+ 
++// ResponsesSSERetry is present only for native HTTP attempts owned by the relay loop.
++type ResponsesSSERetry struct {
++	Attempt   int
++	Remaining int
++	Malformed bool // scanner owner writes, retry policy reads after join
++	Retry     bool
++	History   []ResponsesFailure
++}
++
++// DiscardResponsesSSE clears the discarded stream's observations, keeping the
++// request start, billing reservation, routing and plugin history intact.
++func (info *RelayInfo) DiscardResponsesSSE() {
++	if retry := info.ResponsesSSERetry; len(retry.History) < 32 {
++		retry.History = append(retry.History, info.StreamStatus.ResponsesFailures()...)
++	}
++	info.StreamStatus = nil
++	info.ReceivedResponseCount = 0
++	info.isFirstResponse = true
++	info.FirstResponseTime = info.StartTime.Add(-time.Second)
++	info.ResponseModel = nil
++	info.LastError = nil
++}
++
+ func (info *RelayInfo) IsFirstResponsePending() bool {
+ 	return info != nil && info.isFirstResponse
+ }
+diff --git a/relay/common/responses_diagnostics.go b/relay/common/responses_diagnostics.go
+index e7a3b0eff859761cfa1d4b5115b2e23c9a7fb07c..f8e9777abba138462a1af7749d54f0f6d4589120 100644
+--- a/relay/common/responses_diagnostics.go
++++ b/relay/common/responses_diagnostics.go
+@@ -61,6 +61,8 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
+ 	}
+ 	if httpStatus == http.StatusSwitchingProtocols {
+ 		failure.Transport = "websocket"
++	} else if info.ResponsesSSERetry != nil {
++		failure.Attempt = info.ResponsesSSERetry.Attempt
+ 	}
+ 	failure.readError(raw)
+ 	// Some providers send both error and response.failed. Bound repeats per attempt.
+diff --git a/relay/helper/common.go b/relay/helper/common.go
+index 49c651c02b2b05edd8834395b361f80fda32cf4d..3a5cbce406bdead044129c39b181aaf37956dcf0 100644
+--- a/relay/helper/common.go
++++ b/relay/helper/common.go
+@@ -26,6 +26,7 @@ type streamKeepAliveWriter struct {
+ 	cancel      context.CancelFunc
+ 	done        chan struct{}
+ 	pingContext *gin.Context
++	pingFailed  bool // read only after stop joins the keepalive
+ }
+ 
+ func (writer *streamKeepAliveWriter) stop() {
+@@ -113,7 +114,12 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
+ 	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
+ 	c.Writer = writer
+ 	go writer.keepAlive(ctx, interval)
+-	return writer.stop
++	return func() {
++		writer.stop()
++		if writer.pingFailed {
++			c.Set("stream_ping_failed", true)
++		}
++	}
+ }
+ 
+ // keepAliveWriter 返回 c.Writer 链上的请求保活，包括被其他 writer（如请求插件的回复检查）包裹的情况。
+@@ -137,6 +143,7 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
+ 	defer writer.cancel()
+ 	defer func() {
+ 		if recovered := recover(); recovered != nil {
++			writer.pingFailed = true
+ 			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
+ 		}
+ 	}()
+@@ -147,7 +154,11 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
+ 		case <-ctx.Done():
+ 			return
+ 		case <-ticker.C:
+-			if ctx.Err() != nil || writer.ping() != nil {
++			if ctx.Err() != nil {
++				return
++			}
++			if writer.ping() != nil {
++				writer.pingFailed = true
+ 				return
+ 			}
+ 		}
+diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
+index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d0f5a315b 100644
+--- a/relay/helper/stream_scanner.go
++++ b/relay/helper/stream_scanner.go
+@@ -125,6 +125,17 @@ type StreamScannerOption func(*streamScannerConfig)
+ 
+ type streamScannerConfig struct {
+ 	isFirstResponse func(data string) bool
++	prefixTimeout   time.Duration
++	flushPrefix     func() error
++}
++
++// WithStreamPrefixTimeout bounds the delay of withheld data even if the
++// upstream sends only comments. The stream owner serializes the flush with
++// both data and ping writes, starting the clock at the first data frame.
++func WithStreamPrefixTimeout(timeout time.Duration, flush func() error) StreamScannerOption {
++	return func(cfg *streamScannerConfig) {
++		cfg.prefixTimeout, cfg.flushPrefix = timeout, flush
++	}
+ }
+ 
+ // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
+@@ -234,6 +245,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 			defer func() {
+ 				if r := recover(); r != nil {
+ 					logger.LogError(c, common.LogText("ping goroutine panic: %v", r))
++					c.Set("stream_ping_failed", true)
+ 					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic: %v", r))
+ 					stop()
+ 				}
+@@ -256,6 +268,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 						err = PingData(c)
+ 					}()
+ 					if err != nil {
++						c.Set("stream_ping_failed", true)
+ 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
+ 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
+ 						return
+@@ -289,11 +302,32 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 			stop()
+ 			wg.Done()
+ 		}()
+-		for data := range dataChan {
++		var deadline <-chan time.Time
++		for {
++			var data string
++			var ok bool
++			select {
++			case data, ok = <-dataChan:
++				if !ok {
++					return
++				}
++				if cfg.flushPrefix != nil && deadline == nil {
++					deadline = time.After(cfg.prefixTimeout)
++				}
++			case <-deadline:
++				// Empty frames never enter dataChan.
++			}
+ 			sr.reset()
+ 			func() {
+ 				writeMutex.Lock()
+ 				defer writeMutex.Unlock()
++				if !ok {
++					if err := cfg.flushPrefix(); err != nil {
++						sr.Stop(err)
++					}
++					cfg.flushPrefix, deadline = nil, nil
++					return
++				}
+ 				dataHandler(data, sr)
+ 			}()
+ 			if sr.IsStopped() {
+@@ -335,6 +369,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 			if !hasDataPrefix && data != "[DONE]" {
+ 				field, _, _ := strings.Cut(data, ":")
+ 				sseField := field == "" || field == "event" || field == "id" || field == "retry"
++				if !sseField && info.ResponsesSSERetry != nil {
++					info.ResponsesSSERetry.Malformed = true
++				}
+ 				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText {
+ 					if nonEventText.Len() > 0 {
+ 						nonEventText.WriteByte('\n')
+diff --git a/relay/responses_handler.go b/relay/responses_handler.go
+index b904de09f229e21deb0660f6736a16542bd92529..ae0d42c74ab88e2e1deaee73e95a533459845b0b 100644
+--- a/relay/responses_handler.go
++++ b/relay/responses_handler.go
+@@ -72,6 +72,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
+ 	}
+ 
+ 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
++	if retry := info.ResponsesSSERetry; retry != nil && retry.Retry {
++		return newAPIError
++	}
+ 	if newAPIError == nil {
+ 		newAPIError = WaiveEmptyStreamFailure(c, info)
+ 	}
+diff --git a/service/log_info_generate.go b/service/log_info_generate.go
+index 6265f5343048a6e6bd9fb167e2f3a83edb43907b..6c9b1c1a9f67c9dd053372168e2aff89af45d3d5 100644
+--- a/service/log_info_generate.go
++++ b/service/log_info_generate.go
+@@ -172,7 +172,11 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
+ 		return
+ 	}
+ 	ss := relayInfo.StreamStatus
+-	if failures := ss.ResponsesFailures(); len(failures) > 0 {
++	failures := ss.ResponsesFailures()
++	if retry := relayInfo.ResponsesSSERetry; retry != nil && len(retry.History) > 0 {
++		failures = slices.Concat(retry.History, failures)
++	}
++	if len(failures) > 0 {
+ 		other.SetAdmin("responses_failures", failures)
+ 	}
+ 	status := "ok"
+diff --git a/service/request_policy.go b/service/request_policy.go
+index 69e30be03309e609d40cc6c10b37d4d6595f396b..c7d1c1f0654f6b702d82abcd1ea065dc5895e9ed 100644
+--- a/service/request_policy.go
++++ b/service/request_policy.go
+@@ -24,16 +24,18 @@ type PolicyDecision struct {
+ }
+ 
+ type PolicyEvent struct {
+-	Attempt     int            `json:"attempt"`
+-	ChannelID   int            `json:"channel_id,omitempty"`
+-	Group       string         `json:"group,omitempty"`
+-	Rule        string         `json:"rule,omitempty"`
+-	Status      int            `json:"status,omitempty"`
+-	ErrorCode   string         `json:"error_code,omitempty"`
+-	ErrorSource string         `json:"error_source,omitempty"`
+-	ElapsedMS   int64          `json:"elapsed_ms"`
+-	Decision    PolicyDecision `json:"decision"`
+-	Health      string         `json:"health,omitempty"`
++	Attempt      int            `json:"attempt"`
++	ChannelID    int            `json:"channel_id,omitempty"`
++	Group        string         `json:"group,omitempty"`
++	Rule         string         `json:"rule,omitempty"`
++	Status       int            `json:"status,omitempty"`
++	PolicyStatus int            `json:"policy_status,omitempty"`
++	PolicyBasis  string         `json:"policy_basis,omitempty"`
++	ErrorCode    string         `json:"error_code,omitempty"`
++	ErrorSource  string         `json:"error_source,omitempty"`
++	ElapsedMS    int64          `json:"elapsed_ms"`
++	Decision     PolicyDecision `json:"decision"`
++	Health       string         `json:"health,omitempty"`
+ }
+ 
+ // RequestPolicyState records how one request was routed so administrators can
