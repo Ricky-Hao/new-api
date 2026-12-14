@@ -47,7 +47,7 @@ GOWORK=off GOFLAGS=-timeout=20m python3 tools/patchset.py test --target .work/ap
 
 目标 `main` 的 PR 运行维护工具测试、完整应用分支生成、四个 Go 模块的 vet/build/test，以及前端 typecheck/test。各 job 从同一维护 SHA 和 base 生成真实应用分支，并比较 branch、commit 和 tree。PR 清单和补丁修改会实际参与这些检查。应用分支中的上游 workflow 原文归档到 `.github/upstream-workflows/`，活动 CI 只由维护 `main` 管理。
 
-只有 PR **实际合并到 main** 的 `pull_request_target: closed` 事件会在检查通过后发布，使用事件中的真实 `merge_commit_sha`。没有直接 push、tag 或手动发布入口。镜像从生成应用的原始 Dockerfile 构建 `linux/amd64`，一次 build/load，经真实 `/api/status` 就绪校验后才登录并推送 GHCR。
+只有 PR **实际合并到 main** 的 `pull_request: closed` 事件会在检查通过后发布，使用事件中的真实 `merge_commit_sha`。外部 fork 的 PR 可能只有只读权限，计划发布时请从本仓库分支发起 PR。没有直接 push、tag 或手动发布入口。镜像从生成应用的原始 Dockerfile 构建 `linux/amd64`，一次 build/load，经真实 `/api/status` 就绪校验后才登录并推送 GHCR。
 
 `ghcr.io/ricky-hao/new-api:sha-<40 位 SHA>` 中的 SHA 是**维护 main 的合并提交**。镜像标签同时记录维护提交、固定上游 base、应用 branch/commit/tree；tree 指清单重建的源码，位于发布步骤写入 `VERSION=ricky-hao-sha-<维护 SHA>` 之前。只有远端 main 仍等于该维护 SHA 才更新 `latest`。发布队列串行且不取消进行中的推送。
 

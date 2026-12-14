@@ -31,7 +31,7 @@ DO NOT send optional commentary
 
 根开发环境只准备项目依赖与必要 SSH 能力，不安装或改写 coding agent、执行器或全局 Git 身份。根 Docker build context 只构建开发工具链，应用镜像使用生成 checkout 的原 Dockerfile 和 .dockerignore。
 
-CI 的 PR 检查必须实际生成新清单对应的应用分支，各 job 核对同一维护 SHA 的 base/branch/commit/tree。只允许真实 merged 到 main 的 pull_request_target closed 事件，在实际 merge_commit_sha 检查通过后发布镜像。保留最小权限、发布串行队列、一次 build/load、readiness 严格单 JSON 成功校验，以及 main 仍等于该 SHA 才更新 latest 的保护；不要增加 push/tag/manual 发布入口或 type=gha 镜像缓存。CI 不推 Git 分支；应用分支由负责人在合并检查成功后核对精确来源并发布，不扩大 contents 权限。
+CI 的 PR 检查必须实际生成新清单对应的应用分支，各 job 核对同一维护 SHA 的 base/branch/commit/tree。只允许 `pull_request` 的 `closed` 事件在 PR 实际合入 `main` 且真实 `merge_commit_sha` 检查通过后发布镜像。保留最小权限、发布串行队列、一次 build/load、readiness 严格单 JSON 成功校验，以及 main 仍等于该 SHA 才更新 latest 的保护；不要增加 push/tag/manual 发布入口或 type=gha 镜像缓存。CI 不推 Git 分支；应用分支由负责人在合并检查成功后核对精确来源并发布，不扩大 contents 权限。
 
 工具来源与许可范围见 SOURCES.md；LibreChat 的 MIT 不改变 new-api 应用许可。交付前自查改动、`git diff --check` 和实际应用差异，报告真实执行的检查、必要边界及未完成项。
 

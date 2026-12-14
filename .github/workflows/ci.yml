@@ -3,26 +3,22 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened]
-  # Closed PRs need the base repository token, including merges from forks.
-  # Every job gates this event on merged before executing the merged code.
-  pull_request_target:
-    branches: [main]
-    types: [closed]
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A late preview must never cancel the checks on a merged revision.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'closed' && 'closed' || 'preview' }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
 
 # Open PRs test the normal merge preview; merged PRs test their final merge SHA.
 # Every job uses that same immutable maintenance commit even if main advances.
 jobs:
   patchset:
     name: Validate tools and materialize application branch
-    if: github.event_name == 'pull_request' || github.event.pull_request.merged == true
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -35,7 +31,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: ${{ github.event.pull_request.base.repo.full_name }}
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
 
       - name: Test maintenance tools
@@ -55,7 +51,7 @@ jobs:
   backend:
     name: Backend vet, build, and test
     needs: patchset
-    if: github.event_name == 'pull_request' || github.event.pull_request.merged == true
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -66,7 +62,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: ${{ github.event.pull_request.base.repo.full_name }}
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
 
       - name: Reproduce validated application
@@ -139,7 +135,7 @@ jobs:
   frontend:
     name: Frontend typecheck and test
     needs: patchset
-    if: github.event_name == 'pull_request' || github.event.pull_request.merged == true
+    if: github.event.action != 'closed' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -151,7 +147,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: ${{ github.event.pull_request.base.repo.full_name }}
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
 
       - name: Reproduce validated application
@@ -185,7 +181,10 @@ jobs:
   image:
     name: Build, verify, and publish service image
     needs: [patchset, backend, frontend]
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true && github.repository == 'Ricky-Hao/new-api'
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'closed' &&
+      github.event.pull_request.merged == true && github.ref == 'refs/heads/main' &&
+      github.event.pull_request.merge_commit_sha != '' && github.repository == 'Ricky-Hao/new-api'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

@@ -151,7 +151,7 @@ GOWORK=off GOFLAGS=-timeout=20m python3 tools/patchset.py test --target .work/ap
 
 CI 的后端保留 `make test` 与 `GOFLAGS=-timeout=20m`；前端保留真实类型检查和测试。维护生成 job 输出 base/branch/commit/tree，其他检查与镜像 job 比较同一精确维护 SHA 重建的全部结果。应用分支没有活动 `.github/workflows/`，原上游文件在非活动归档目录中保留；该分支 push/tag/manual 不构成镜像发布入口。
 
-镜像只在 PR 实际合并 main 的 closed 事件、该真实 merge SHA 的全部检查成功后发布。发布步骤在比对应用 commit/tree 后只写入 `VERSION`，使用应用原 Dockerfile 和 `.dockerignore`；镜像标签区分维护合并 SHA、固定上游 base、应用 branch/commit/tree，tree 记录版本写入前的源码。保留一次 build/load、两分钟有限重试且含 `--retry-all-errors` 的 readiness、`jq -s` 严格单 JSON `success=true` 校验，以及就绪后才登录/推送的顺序。不得增加发布入口、扩大 token 权限或恢复 `type=gha` 镜像缓存。
+工作流使用 `pull_request` 事件。预览检查和关闭事件分组排队，关闭但未合并的 PR 跳过全部作业。只有实际合入 `main` 的 `closed` 事件，且真实 `merge_commit_sha` 的全部检查通过后，才能发布镜像。外部 fork 的工作流令牌可能无法写入 GHCR，发布前应确认 PR 来源和发布权限。发布步骤在比对应用 commit/tree 后只写入 `VERSION`，使用应用原 Dockerfile 和 `.dockerignore`；镜像标签区分维护合并 SHA、固定上游 base、应用 branch/commit/tree，tree 记录版本写入前的源码。保留一次 build/load、两分钟有限重试且含 `--retry-all-errors` 的 readiness、`jq -s` 严格单 JSON `success=true` 校验，以及就绪后才登录/推送的顺序。不得增加发布入口、扩大 token 权限或恢复 `type=gha` 镜像缓存。
 
 CI 不推 Git 分支，保留 `contents: read`。维护变更合并并检查成功后，由负责人发布应用快照：
 
