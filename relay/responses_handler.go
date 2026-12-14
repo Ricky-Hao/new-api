@@ -72,6 +72,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
+	if retry := info.ResponsesSSERetry; retry != nil && retry.Retry {
+		return newAPIError
+	}
 	if newAPIError == nil {
 		newAPIError = WaiveEmptyStreamFailure(c, info)
 	}

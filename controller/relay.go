@@ -198,6 +198,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	if relayFormat == types.RelayFormatOpenAIResponses && relayInfo.IsStream && c.Request.Method == http.MethodPost &&
+		relayInfo.RelayMode == relayconstant.RelayModeResponses && !c.Writer.Written() {
+		relayInfo.ResponsesSSERetry = &relaycommon.ResponsesSSERetry{}
+		defer func() {
+			if len(relayInfo.ResponsesSSERetry.History) > 0 {
+				policy := service.RequestPolicy(c)
+				logger.LogInfo(c, common.LogText("responses_sse_result attempts=%d success=%t", policy.Attempts, policy.Successful))
+			}
+		}()
+	}
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.StreamStatus = nil
@@ -227,6 +237,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+		if retry := relayInfo.ResponsesSSERetry; retry != nil {
+			retry.Attempt = service.RequestPolicy(c).Attempts
+			retry.Remaining = common.RetryTimes - retryParam.GetRetry()
+			retry.Retry = false
+		}
 
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
@@ -242,6 +257,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		if retry := relayInfo.ResponsesSSERetry; retry != nil && retry.Retry && newAPIError == nil {
+			// Only an uncommitted SSE prefix can reach here. No channel error
+			// processing: a policy status is not an upstream HTTP response.
+			if c.Request.Context().Err() != nil {
+				newAPIError = types.NewError(c.Request.Context().Err(), types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
+				break
+			}
+			relayInfo.DiscardResponsesSSE()
+			c.Set(common.UpstreamRequestIdKey, "")
+			continue
+		}
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)

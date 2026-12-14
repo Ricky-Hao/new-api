@@ -843,6 +843,13 @@ func (w *replyWriter) Write(data []byte) (int, error) {
 	}
 	switch w.mode {
 	case replyStream:
+		// event forwards standalone comments unchanged. For a Responses
+		// retry, keep the report capture in the path and return its write
+		// result to PingData before the handler decides whether to retry.
+		if w.socket == nil && w.format == types.RelayFormatOpenAIResponses && w.info.ResponsesSSERetry != nil &&
+			len(w.buffer) == 0 && bytes.Equal(data, []byte(": PING\n\n")) {
+			return w.ResponseWriter.Write(data)
+		}
 		w.buffer = append(w.buffer, data...)
 		w.events()
 		return len(data), nil
