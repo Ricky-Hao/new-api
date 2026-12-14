@@ -172,6 +172,9 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		return
 	}
 	ss := relayInfo.StreamStatus
+	if failures := ss.ResponsesFailures(); len(failures) > 0 {
+		other.SetAdmin("responses_failures", failures)
+	}
 	status := "ok"
 	emptyFailure := ss.EndedWithoutEvent()
 	if !ss.IsNormalEnd() || ss.HasErrors() || ss.ResponseFailed() || emptyFailure {

@@ -982,6 +982,7 @@ func TestResponsesWebSocketInterruptControlErrorsDoNotHideNewFailures(t *testing
 	for _, scenario := range []string{"rejected before acceptance", "failed after acceptance", "failed with control pending"} {
 		t.Run(scenario, func(t *testing.T) {
 			accepted := scenario != "rejected before acceptance"
+			warnings := captureResponsesWarnings(t)
 			controlPending := scenario == "failed with control pending"
 			const rejection = `{"type":"error","event_id":"wrong-interrupt","status":400,"error":{"type":"invalid_request_error","code":"response_not_found","message":"No such response"}}`
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
@@ -1066,6 +1067,10 @@ func TestResponsesWebSocketInterruptControlErrorsDoNotHideNewFailures(t *testing
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, quotas)
+			lines := warnings()
+			assert.Equal(t, 1, strings.Count(lines, "responses_failure "))
+			assert.Contains(t, lines, "responses-ws-billing-ws-1 | responses_failure ")
+			assert.NotContains(t, lines, "response_not_found")
 		})
 	}
 }
@@ -1231,7 +1236,31 @@ func TestResponsesWebSocketInterruptReceiptAcrossCompletion(t *testing.T) {
 	}
 }
 
+func captureResponsesWarnings(t *testing.T) func() string {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "warnings")
+	require.NoError(t, err)
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = file
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		common.LogWriterMu.Unlock()
+		require.NoError(t, file.Close())
+	})
+	return func() string {
+		data, err := os.ReadFile(file.Name())
+		require.NoError(t, err)
+		return string(data)
+	}
+}
+
 func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing.T) {
+	previous := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = false
+	t.Cleanup(func() { constant.ErrorLogEnabled = previous })
 	for _, tc := range []struct {
 		name, upstream, wantType, wantMessage string
 		status                                int
@@ -1239,8 +1268,10 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 		{name: "structured error", upstream: `{"type":"error","response_id":"rejected","status":400,"error":{"type":"invalid_request_error","code":"invalid_input","message":"Invalid input"}}`, status: http.StatusBadRequest, wantType: "invalid_request_error", wantMessage: "Invalid input"},
 		// A frame without an error object is still reported as a request error.
 		{name: "bare error", upstream: `{"type":"error","status":500,"message":"upstream rejected"}`, status: http.StatusInternalServerError, wantType: "invalid_request_error", wantMessage: "upstream rejected"},
+		{name: "no status", upstream: `{"type":"error","code":"rate_limit_exceeded","message":"Rate limit for private-user"}`, status: http.StatusBadRequest, wantType: "invalid_request_error", wantMessage: "Rate limit for private-user"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			warnings := captureResponsesWarnings(t)
 			preConsumed := make(chan int, 1)
 			tokenID := make(chan int, 1)
 			// Pre-consume no longer estimates completion tokens, so an output-priced expression reserves nothing to refund.
@@ -1293,6 +1324,29 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 			}
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, nil)
+			lines := warnings()
+			require.Equal(t, 1, strings.Count(lines, "responses_failure "))
+			_, payload, found := strings.Cut(lines, "responses-ws-billing-ws-0 | responses_failure ")
+			require.True(t, found)
+			payload, _, _ = strings.Cut(payload, "\n")
+			var failure map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(payload, &failure))
+			assert.Equal(t, "websocket", failure["transport"])
+			assert.Equal(t, float64(101), failure["http_status"])
+			assert.Equal(t, float64(fixture.channel.Id), failure["channel_id"])
+			assert.Equal(t, float64(1), failure["attempt"])
+			assert.Equal(t, "error", failure["event"])
+			assert.Equal(t, true, failure["rejected"])
+			assert.Equal(t, false, failure["has_output"])
+			assert.NotContains(t, lines, tc.wantMessage)
+			if tc.name == "no status" {
+				assert.NotContains(t, failure, "event_status")
+				assert.NotContains(t, failure, "error_type")
+				assert.Equal(t, "rate_limit_exceeded", failure["code"])
+				assert.Equal(t, "rate_limit", failure["reason"])
+			} else {
+				assert.Equal(t, float64(tc.status), failure["event_status"])
+			}
 		})
 	}
 }
@@ -1365,22 +1419,35 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			name, expression, terminal string
 			// sseTerminal is the flat error envelope used by the Responses SSE
 			// protocol; the WebSocket protocol nests the error instead.
-			sseTerminal string
-			delta       bool
-			failed      bool
-			ignored     bool
+			sseTerminal    string
+			delta          bool
+			toolDelta      bool
+			terminalOutput bool
+			firstFrame     bool
+			failed         bool
+			ignored        bool
 		}{
 			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
 			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
 			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
+			{name: "tool-output", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.done","response":{"id":"first","status":"failed","error":{"type":"server_error","code":"upstream_timeout","status_code":"504","message":"sensitive upstream detail"}}}`, toolDelta: true, failed: true},
+			{name: "terminal-tool-only", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","output":[{"type":"function_call","name":"private-tool-input","arguments":"{}"}]}}`, terminalOutput: true, failed: true},
+			{name: "first-event-failure", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, sseTerminal: `{"type":"error","code":"server_error","error_type":"api_error","message":"sensitive upstream detail"}`, firstFrame: true, failed: true},
 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
 			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				warnings := captureResponsesWarnings(t)
 				events := []string{`{"type":"response.created","response":{"id":"first","status":"in_progress"}}`}
+				if tc.firstFrame {
+					events = nil
+				}
+				if tc.toolDelta {
+					events = append(events, `{"type":"response.function_call_arguments.delta","delta":"private-tool-input"}`)
+				}
 				if tc.delta {
 					events = append(events, `{"type":"response.output_text.delta","delta":"hello"}`)
 				}
@@ -1457,10 +1524,39 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				var other map[string]any
 				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 				stream := other["stream_status"].(map[string]any)
+				lines := warnings()
+				admin := other["admin_info"].(map[string]any)
 				if tc.failed {
+					require.Equal(t, 1, strings.Count(lines, "responses_failure "))
+					assert.Contains(t, lines, logs[0].RequestId+" | responses_failure ")
+					failures, ok := admin["responses_failures"].([]any)
+					require.True(t, ok)
+					require.Len(t, failures, 1)
+					failure := failures[0].(map[string]any)
+					assert.Equal(t, tc.delta || tc.toolDelta || tc.terminalOutput, failure["has_output"])
+					assert.NotContains(t, failure, "rejected")
+					if tc.firstFrame && transport == "http-sse" {
+						assert.Equal(t, "error", failure["event"])
+						assert.Equal(t, "api_error", failure["error_type"])
+						assert.Equal(t, "server_error", failure["code"])
+					}
+					if tc.toolDelta {
+						assert.Equal(t, "response.done", failure["event"])
+						assert.Equal(t, float64(504), failure["event_status"])
+						assert.Equal(t, "server_error", failure["error_type"])
+						assert.Equal(t, "upstream_timeout", failure["code"])
+					} else if tc.firstFrame || tc.sseTerminal == "" || transport == "http-sse" {
+						assert.NotContains(t, failure, "event_status")
+					} else {
+						assert.Equal(t, "error", failure["event"])
+						assert.Contains(t, failure, "event_status")
+					}
+					assert.NotContains(t, logs[1].Other, "responses_failures")
 					assert.Equal(t, "error", stream["status"])
 					assert.Equal(t, "failed", stream["response_status"])
 				} else {
+					assert.NotContains(t, lines, "responses_failure ")
+					assert.NotContains(t, admin, "responses_failures")
 					assert.Equal(t, "ok", stream["status"])
 					if tc.name == "completed-at-output-limit" {
 						assert.Equal(t, "incomplete", stream["response_status"])
@@ -1469,6 +1565,8 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					}
 				}
 				assert.NotContains(t, logs[0].Other, "sensitive upstream detail")
+				assert.NotContains(t, lines, "sensitive upstream detail")
+				assert.NotContains(t, logs[0].Other+lines, "private-tool-input")
 				expectedRequests := int64(len(quotas))
 				if tc.ignored {
 					expectedRequests--
@@ -1479,6 +1577,64 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+	warnings := captureResponsesWarnings(t)
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	var attempts atomic.Int32
+	const failed = `{"type":"response.failed","response":{"status":"failed","usage":null,"error":{"status":429,"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit for confidential-person@example.invalid"}}}`
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			`{"type":"response.output_text.delta","delta":"confidential-model-text"}`,
+			`{"type":"error","status":600,"status_code":429.5,"code":"confidentialIdentifier","error":{"type":"confidential-type","message":"Bearer sk-confidential https://example.invalid/private\nprivate"}}`,
+			failed,
+		} {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+		}
+	}
+	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"confidential-input","stream":true}`))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Contains(t, string(body), failed)
+	assert.Equal(t, int32(1), attempts.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000})
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
+	lines := warnings()
+	assert.Equal(t, 2, strings.Count(lines, "responses-http-billing | responses_failure "))
+	for _, secret := range []string{"confidential", "example.invalid", "private", "Bearer", fixture.token.Key, "upstream-first"} {
+		assert.NotContains(t, lines+log.Other+log.Content, secret)
+	}
+	model.FormatAdminLogs([]*model.Log{&log})
+	assert.Contains(t, log.Other, "stream_not_successful")
+	var other struct {
+		Admin struct {
+			Failures []common.RawMessage `json:"responses_failures"`
+		} `json:"admin_info"`
+		Stream map[string]any `json:"stream_status"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "failed", other.Stream["response_status"])
+	assert.Equal(t, "eof", other.Stream["end_reason"])
+	require.Len(t, other.Admin.Failures, 2)
+	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
+	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
+	userLogs, err := model.GetLogByTokenId(fixture.token.Id)
+	require.NoError(t, err)
+	require.Len(t, userLogs, 1)
+	assert.Contains(t, userLogs[0].Other, "stream_status")
+	assert.NotContains(t, userLogs[0].Other, "responses_failures")
+	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
 }
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
@@ -1800,6 +1956,7 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 		{name: "after error", firstTerminalType: "error", firstTerminal: `{"type":"error","response_id":"first","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			warnings := captureResponsesWarnings(t)
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
 				for _, turn := range [][]string{
 					{`{"type":"response.created","response":{"id":"first","status":"in_progress"}}`, tc.firstTerminal},
@@ -1828,6 +1985,7 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 			require.Equal(t, "response.created", created["type"], "the late error must not reach the client or end the request: %v", created)
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			fixture.closeAndWait(t)
+			assert.NotContains(t, warnings(), "responses-ws-billing-ws-1 | responses_failure ")
 			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
 		})
 	}

@@ -569,6 +569,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						continue
 					}
+					// A nested response ID can disagree with the error envelope. Leave
+					// forwarding unchanged but don't attribute it to this generation.
+					if event.responsesWSIdentity.compatible(eventID) && (responseID == "" || eventResponseID == "" || eventResponseID == responseID) {
+						info.ObserveResponsesEvent(c, &event.ResponsesStreamResponse, incoming.body, http.StatusSwitchingProtocols, !accepted)
+					}
 					if accepted {
 						if rejection.Error != nil {
 							code := ""
@@ -611,6 +616,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					accepted = true
 					if eventResponseID != "" {
 						responseID = eventResponseID
+					}
+					if event.responsesWSIdentity.compatible(eventID) && (event.EventID == "" || !s.isObsoleteEvent("", event.EventID, nil)) {
+						info.ObserveResponsesEvent(c, &event.ResponsesStreamResponse, incoming.body, http.StatusSwitchingProtocols, false)
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)

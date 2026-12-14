@@ -56,6 +56,10 @@ type StreamStatus struct {
 	incompleteReason string
 	expectsTerminal  bool
 
+	// Diagnostic state only. Never included in OutcomeSnapshot or Summary.
+	responsesOutput   bool
+	responsesFailures []ResponsesFailure
+
 	// noEvent records that the upstream ended the stream without a single data
 	// event; nonEventText keeps the start of what it sent instead, and
 	// noEventWritten the size of the client response at that point.
