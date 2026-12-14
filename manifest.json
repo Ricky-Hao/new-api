@@ -1,10 +1,10 @@
 {
   "format": 1,
   "upstream": "https://github.com/QuantumNous/new-api.git",
-  "base": "04dfcbb7128982d78b63a2ecb15f6d20c7305f44",
+  "base": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
   "application": {
-    "ref": "refs/tags/v1.0.0-rc.52",
-    "branch": "v1.0.0-rc.52"
+    "ref": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
+    "branch": "upstream-65e80c796"
   },
   "patches": [
     {
