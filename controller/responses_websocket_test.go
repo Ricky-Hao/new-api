@@ -18,6 +18,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -27,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -276,6 +278,7 @@ func TestResponsesWSRequestRunnerSharesRedisSuccessLimitWithHTTP(t *testing.T) {
 }
 
 type responsesWSBillingTest struct {
+	beforeRelay  func(*gin.Context)
 	httpUpstream http.HandlerFunc
 	httpDone     chan struct{}
 	user         *model.User
@@ -413,6 +416,9 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	engine.POST("/v1/responses", middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
 		defer func() { fixture.httpDone <- struct{}{} }()
 		c.Set(common.RequestIdKey, "responses-http-billing")
+		if fixture.beforeRelay != nil {
+			fixture.beforeRelay(c)
+		}
 		Relay(c, types.RelayFormatOpenAIResponses)
 	})
 	gateway := httptest.NewServer(engine)
@@ -1580,6 +1586,9 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 }
 
 func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+	previous := common.RetryTimes
+	common.RetryTimes = 3
+	t.Cleanup(func() { common.RetryTimes = previous })
 	warnings := captureResponsesWarnings(t)
 	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
 	var attempts atomic.Int32
@@ -1627,14 +1636,327 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
 	assert.Equal(t, "failed", other.Stream["response_status"])
 	assert.Equal(t, "eof", other.Stream["end_reason"])
 	require.Len(t, other.Admin.Failures, 2)
-	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
-	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
+	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure","retry_block_reason":"output_event"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
+	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit","retry_block_reason":"output_event"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
+	assert.Equal(t, 2, strings.Count(lines, `"retry_block_reason":"output_event"`))
+	assert.NotContains(t, lines, "responses_sse_retry ")
 	userLogs, err := model.GetLogByTokenId(fixture.token.Id)
 	require.NoError(t, err)
 	require.Len(t, userLogs, 1)
 	assert.Contains(t, userLogs[0].Other, "stream_status")
 	assert.NotContains(t, userLogs[0].Other, "responses_failures")
 	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
+}
+
+func TestResponsesSSERetry(t *testing.T) {
+	const created = `{"type":"response.created","response":{"id":"old","status":"in_progress","output":[],"usage":null}}`
+	const progress = `{"type":"response.in_progress","response":{"id":"old","status":"in_progress"}}`
+	const unknown = `{"type":"response.failed","response":{"id":"old","status":"failed","output":[],"usage":null,"error":{"code":"opaque_vendor_fault","type":"private-marker","message":"private-marker"}}}`
+	const explicit = `{"type":"response.failed","response":{"status":"failed","error":{"http_status_code":"503"}}}`
+	const cacheCreated = `{"type":"response.created","sequence_number":0,"response":{"id":"old","status":"in_progress","output":[],"prompt_cache_options":{"mode":"implicit","ttl":"30m","comparison_response_id":null}}}`
+	const cacheFailed = `{"type":"response.failed","sequence_number":1,"response":{"id":"old","status":"failed","error":{"code":"server_error"},"prompt_cache_options":{"mode":"explicit","ttl":"12h","comparison_response_id":"private-marker"}}}`
+	const success = `{"type":"response.created","response":{"id":"new","status":"in_progress"}}`
+	const delta = `{"type":"response.output_text.delta","delta":"hello"}`
+	const completed = `{"type":"response.completed","response":{"id":"new","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
+	for _, tc := range []struct {
+		name, enable, prefix, failure, decision, block string
+		requests                                       int
+	}{
+		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", "", 2},
+		{"cache-created", "true", cacheCreated, unknown, "retry_status_matched", "", 2},
+		{"cache-failed", "false", "", cacheFailed, "retry_status_matched", "", 2},
+		{"cache-off", "false", cacheCreated, unknown, "unknown_disabled", "", 1},
+		{"mixed", "true", `{"type":"response.created","response":{"private-marker":"https://example.invalid/private"}}` + "\n" + delta, unknown, "retry_status_matched", "unknown_response_field", 2},
+		{"off", "", created, unknown, "unknown_disabled", "", 1},
+		{"exhaust", "true", created, unknown, "attempt_budget_exhausted", "", 4},
+		{"strict", "true", created, unknown, "strict_session", "", 1},
+		{"pinned", "true", "", explicit, "pinned_channel", "", 1},
+		{"policy", "true", "", unknown, "status_not_retryable", "", 1},
+		{"explicit", "false", "", explicit, "retry_status_matched", "", 2},
+		{"category", "false", "", `{"type":"error","code":"server_error"}`, "retry_status_matched", "", 2},
+		{"excluded", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":524,"type":"server_error"}}}`, "system_retry_exclusion", "", 1},
+		{"disabled", "true", "", cacheFailed, "", "retry_disabled", 1},
+		{"turn-header", "true", "", unknown, "", "turn_state_header", 1},
+		{"reasoning-header", "true", created, explicit, "", "reasoning_header", 1},
+		{"cache-extra", "true", "", strings.Replace(cacheFailed, `"ttl":`, `"private-marker":null,"ttl":`, 1), "", "invalid_cache_options", 1},
+		{"hosted-tools", "true", cacheCreated, `{"type":"response.failed","response":{"id":"old","status":"failed","tool_usage":{"web_search":{"num_requests":0}}}}`, "", "tool_usage", 1},
+		{"code-exclusion", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bad_response_body"}}}`, "", "excluded_code", 1},
+		{"conflict", "true", "", `{"type":"response.failed","status":504,"response":{"status":"failed","error":{"status":500}}}`, "", "status_conflict", 1},
+		{"business", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":500,"code":"invalid_argument"}}}`, "", "business_error", 1},
+		{"policy-block", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"type":"prompt_blocked"}}}`, "", "business_error", 1},
+		{"context", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"message":"Maximum context length exceeded"}}}`, "", "business_error", 1},
+		{"delivered", "true", created + "\n" + delta, explicit, "", "output_event", 1},
+		{"tool", "true", `{"type":"response.function_call_arguments.delta","delta":"private-marker"}`, unknown, "", "tool_event", 1},
+		{"reasoning", "true", `{"type":"response.reasoning_text.delta","delta":"thinking"}`, unknown, "", "reasoning_event", 1},
+		{"image", "true", `{"type":"response.image_generation_call.in_progress"}`, unknown, "", "image_event", 1},
+		{"terminal-tool", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"function_call","status":"in_progress"}]}}`, "", "response_output", 1},
+		{"usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`, "", "unsafe_usage", 1},
+		{"vendor-usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"server_tool_use":{"web_search_requests":1}}}}`, "", "unsafe_usage", 1},
+		{"terminal-image", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"image_generation_call","result":"image"}]}}`, "", "response_output", 1},
+		{"terminal-reasoning", "true", "", `{"type":"response.failed","response":{"status":"failed","reasoning":{"encrypted_content":"sealed"}}}`, "", "invalid_text_or_reasoning", 1},
+		{"incomplete", "true", created, `{"type":"response.incomplete","response":{"status":"incomplete"}}`, "", "", 1},
+		{"invalid", "true", "", `{"type":"response.failed"}`, "", "missing_response", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", tc.enable)
+			previous, ranges := common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges
+			common.RetryTimes = 3
+			t.Cleanup(func() { common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges = previous, ranges })
+			if tc.name == "policy" {
+				require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("503"))
+			} else if tc.name == "disabled" {
+				common.RetryTimes = 0
+			}
+			warnings := captureResponsesWarnings(t)
+			expression, charge := `tier("request", fixed(0.002))`, 1000
+			if tc.name == "terminal-image" {
+				// One completed image on a failed response is still billable.
+				previousPrice := operation_setting.GetToolPrice(dto.BuildInToolImageGeneration)
+				operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, 2)
+				t.Cleanup(func() { operation_setting.SetToolPriceForTest(dto.BuildInToolImageGeneration, previousPrice) })
+				charge += 1000
+			}
+			if tc.name == "recover" || tc.name == "exhaust" {
+				expression = `tier("input", p * 2)`
+				if tc.name == "exhaust" {
+					charge = 0
+				}
+			}
+			fixture := newResponsesWSBillingTest(t, expression, nil)
+			fixture.beforeRelay = func(c *gin.Context) {
+				switch tc.name {
+				case "strict":
+					c.Set("channel_affinity_skip_retry_on_failure", true)
+				case "pinned":
+					service.GetChannelConstraints(c).AddPin(hostdto.ChannelPin{ChannelId: fixture.channel.Id, RetryMode: hostdto.PinRetrySingleAttempt})
+				}
+			}
+			failed := strings.Split(strings.TrimPrefix(tc.prefix+"\n"+tc.failure, "\n"), "\n")
+			succeeded := []string{success, delta, completed}
+			outputReceived := make(chan struct{})
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := failed
+				attempt := attempts.Add(1)
+				switch tc.name {
+				case "turn-header":
+					w.Header().Set("X-Codex-Turn-State", "private-marker")
+				case "reasoning-header":
+					w.Header().Add("X-Reasoning-Included", "")
+					w.Header().Add("X-Reasoning-Included", "private-marker")
+				case "mixed", "cache-failed":
+					var token model.Token
+					if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
+						assert.Equal(t, 2000, token.RemainQuota, "one reservation across attempts")
+					}
+				}
+				if tc.name == "mixed" && attempt == 1 {
+					events = []string{cacheFailed}
+				} else if attempt > 1 && tc.name != "exhaust" && tc.name != "mixed" {
+					events = succeeded
+				}
+				for _, event := range events {
+					if tc.name == "exhaust" {
+						event = strings.ReplaceAll(event, `"old"`, fmt.Sprintf(`"try-%d"`, attempt))
+					}
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+					if tc.name == "recover" && event == delta {
+						// Completion is unavailable until the client sees the first output.
+						w.(http.Flusher).Flush()
+						select {
+						case <-outputReceived:
+						case <-r.Context().Done():
+							return
+						case <-time.After(3 * time.Second):
+							t.Error("output was held until completion")
+							return
+						}
+					}
+				}
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			require.NoError(t, err)
+			var body strings.Builder
+			scanner := bufio.NewScanner(response.Body)
+			for scanner.Scan() {
+				body.WriteString(scanner.Text() + "\n")
+				if tc.name == "recover" && scanner.Text() == "data: "+delta {
+					close(outputReceived)
+				}
+			}
+			require.NoError(t, scanner.Err())
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, int32(tc.requests), attempts.Load())
+			want := failed
+			recovered := tc.requests == 2 && tc.block == ""
+			if recovered {
+				want = succeeded
+			}
+			var expected strings.Builder
+			for _, data := range want {
+				var event dto.ResponsesStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(data, &event))
+				fmt.Fprintf(&expected, "event: %s\ndata: %s\n\n", event.Type, data)
+			}
+			wantBody := expected.String()
+			if tc.name == "exhaust" {
+				wantBody = strings.ReplaceAll(wantBody, `"old"`, `"try-4"`)
+			}
+			assert.Equal(t, wantBody, body.String())
+			assertResponsesWSAccounting(t, fixture, []int{charge})
+			var log model.Log
+			require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
+			lines := warnings()
+			assert.NotContains(t, lines+log.Other+log.Content, "private-marker")
+			assert.NotContains(t, lines+log.Other+log.Content, "opaque_vendor_fault")
+			assert.NotContains(t, lines+log.Other+log.Content, "example.invalid")
+			model.FormatAdminLogs([]*model.Log{&log})
+			var other struct {
+				Admin struct {
+					Failures []map[string]any      `json:"responses_failures"`
+					Policy   []service.PolicyEvent `json:"request_policy"`
+				} `json:"admin_info"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			failures := tc.requests
+			if recovered || tc.name == "incomplete" {
+				failures--
+			}
+			require.Len(t, other.Admin.Failures, failures)
+			assert.Equal(t, failures, strings.Count(lines, "responses_failure "))
+			decisions := failures
+			if tc.block != "" {
+				decisions--
+				assert.Contains(t, lines, `"retry_block_reason":"`+tc.block+`"`)
+				assert.Contains(t, log.Other, "stream_not_successful")
+				tokenLogs, err := model.GetLogByTokenId(fixture.token.Id)
+				require.NoError(t, err)
+				userLogs, _, err := model.GetUserLogs(fixture.user.Id, model.LogFilter{}, 0, 5)
+				require.NoError(t, err)
+				require.Len(t, tokenLogs, 1)
+				require.Len(t, userLogs, 1)
+				public := tokenLogs[0].Other + userLogs[0].Other + body.String()
+				assert.NotContains(t, public, "retry_block_reason")
+				assert.NotContains(t, public, "responses_failures")
+				assert.NotContains(t, public, "policy_status")
+			} else {
+				assert.NotContains(t, lines+log.Other, "retry_block_reason")
+			}
+			for i, failure := range other.Admin.Failures {
+				assert.Equal(t, float64(i+1), failure["attempt"])
+				assert.Equal(t, float64(fixture.channel.Id), failure["channel_id"])
+				assert.Equal(t, float64(200), failure["http_status"])
+				if i == decisions {
+					assert.Equal(t, tc.block, failure["retry_block_reason"])
+				} else {
+					assert.NotContains(t, failure, "retry_block_reason")
+				}
+			}
+			assert.Equal(t, decisions, strings.Count(lines, "responses_sse_retry "))
+			var queries []service.PolicyEvent
+			for _, event := range other.Admin.Policy {
+				if event.PolicyBasis != "" {
+					queries = append(queries, event)
+				}
+			}
+			require.Len(t, queries, decisions)
+			if tc.decision != "" {
+				assert.Equal(t, tc.decision, queries[decisions-1].Decision.Reason)
+			}
+			for i, event := range queries {
+				basis, status := "unknown_fallback", 500
+				switch tc.name {
+				case "cache-failed", "mixed", "category":
+					basis = "error_category"
+				case "off", "cache-off":
+					basis, status = "unknown_disabled", 0
+				case "explicit", "pinned":
+					basis, status = "event_status", 503
+				case "excluded":
+					basis, status = "event_status", 524
+				}
+				assert.Equal(t, i+1, event.Attempt)
+				assert.Equal(t, basis, event.PolicyBasis)
+				assert.Equal(t, status, event.PolicyStatus)
+				assert.Equal(t, i+1 < tc.requests, event.Decision.Action == "retry")
+				assert.Contains(t, lines, fmt.Sprintf("responses_sse_retry attempt=%d channel_id=%d policy_basis=%s policy_status=%d action=%s reason=%s", i+1, fixture.channel.Id, basis, status, event.Decision.Action, event.Decision.Reason))
+			}
+			if recovered {
+				assert.Contains(t, log.Other, "request_completed")
+				assert.Equal(t, 1000, log.PromptTokens)
+				assert.Equal(t, 1, log.CompletionTokens)
+				assert.Contains(t, log.Other, "responses_failures")
+				assert.Contains(t, lines, "responses_failure ")
+				assert.Contains(t, lines, `"attempt":1`)
+				assert.Contains(t, lines, `"http_status":200`)
+			}
+			if tc.name == "recover" || tc.name == "exhaust" {
+				assert.Contains(t, log.Other, `"policy_status":500`)
+				assert.NotContains(t, lines+log.Other, `"event_status"`)
+				assert.NotContains(t, log.Other, `"status":500`)
+				assert.NotContains(t, log.Other, "disable_requested")
+				assert.Contains(t, lines, "responses_sse_retry ")
+				userLogs, err := model.GetLogByTokenId(fixture.token.Id)
+				require.NoError(t, err)
+				require.Len(t, userLogs, 1)
+				assert.NotContains(t, userLogs[0].Other, "responses_failures")
+				assert.NotContains(t, userLogs[0].Other, "policy_status")
+			}
+			if tc.name == "exhaust" {
+				assert.Equal(t, 4, strings.Count(lines, "responses_failure "))
+				assert.Contains(t, lines, `"attempt":4`)
+				assert.Contains(t, log.Other, "stream_not_successful")
+			}
+		})
+	}
+}
+
+func TestResponsesSSERetryHTTPRefund(t *testing.T) {
+	previous := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = previous })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "false")
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	var attempts atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		var token model.Token
+		if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
+			assert.Equal(t, 2000, token.RemainQuota)
+		}
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintln(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"prompt_cache_options":{"mode":"implicit","ttl":"30m"}}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprint(w, `{"error":{"type":"invalid_request_error","message":"final rejection"}}`)
+	}
+	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, http.StatusBadRequest, response.StatusCode)
+	assert.Contains(t, string(body), "final rejection")
+	assert.NotContains(t, string(body), "response.failed")
+	// Refund returns wallet funds before restoring the token asynchronously.
+	require.Eventually(t, func() bool {
+		var token model.Token
+		return model.DB.First(&token, fixture.token.Id).Error == nil && token.RemainQuota == 3000
+	}, 3*time.Second, 10*time.Millisecond)
+	assertResponsesWSAccounting(t, fixture, nil)
 }
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {

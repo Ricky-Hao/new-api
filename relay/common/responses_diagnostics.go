@@ -16,17 +16,18 @@ import (
 
 // ResponsesFailure is safe for the server log and the admin projection only.
 type ResponsesFailure struct {
-	Transport   string `json:"transport"`
-	ChannelID   int    `json:"channel_id"`
-	Attempt     int    `json:"attempt"`
-	HTTPStatus  int    `json:"http_status,omitempty"`
-	Event       string `json:"event"`
-	EventStatus int    `json:"event_status,omitempty"`
-	Code        string `json:"code,omitempty"`
-	ErrorType   string `json:"error_type,omitempty"`
-	Reason      string `json:"reason"`
-	HasOutput   bool   `json:"has_output"`
-	Rejected    bool   `json:"rejected,omitempty"`
+	Transport        string `json:"transport"`
+	ChannelID        int    `json:"channel_id"`
+	Attempt          int    `json:"attempt"`
+	HTTPStatus       int    `json:"http_status,omitempty"`
+	Event            string `json:"event"`
+	EventStatus      int    `json:"event_status,omitempty"`
+	Code             string `json:"code,omitempty"`
+	ErrorType        string `json:"error_type,omitempty"`
+	Reason           string `json:"reason"`
+	HasOutput        bool   `json:"has_output"`
+	Rejected         bool   `json:"rejected,omitempty"`
+	RetryBlockReason string `json:"retry_block_reason,omitempty"`
 }
 
 func (s *StreamStatus) ResponsesFailures() []ResponsesFailure {
@@ -61,6 +62,8 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
 	}
 	if httpStatus == http.StatusSwitchingProtocols {
 		failure.Transport = "websocket"
+	} else if info.ResponsesSSERetry != nil {
+		failure.Attempt = info.ResponsesSSERetry.Attempt
 	}
 	failure.readError(raw)
 	// Some providers send both error and response.failed. Bound repeats per attempt.
@@ -71,6 +74,27 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
 	}
 	s.responsesFailures = append(s.responsesFailures, failure)
 	s.mu.Unlock()
+	if failure.Transport == "websocket" {
+		failure.log(ctx)
+	}
+}
+
+// SSE observation precedes prefix validation. Finalize once after the scanner
+// joins, so deduplication, the warning and the admin record agree even when a
+// later frame or the stream ending disqualifies an otherwise safe failure.
+func (s *StreamStatus) LogResponsesSSEFailures(ctx context.Context, blockReason string) {
+	s.mu.Lock()
+	for i := range s.responsesFailures {
+		s.responsesFailures[i].RetryBlockReason = blockReason
+	}
+	failures := slices.Clone(s.responsesFailures)
+	s.mu.Unlock()
+	for _, failure := range failures {
+		failure.log(ctx)
+	}
+}
+
+func (failure ResponsesFailure) log(ctx context.Context) {
 	data, _ := common.Marshal(failure)
 	logger.LogWarn(ctx, common.LogText("responses_failure %s", data))
 }

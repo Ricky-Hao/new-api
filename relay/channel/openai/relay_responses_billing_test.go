@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -65,6 +66,7 @@ type responsesLifecycleWriter struct {
 	waitForCleanup    bool
 	failWrite         int
 	writeErr          error
+	writeFailed       chan struct{}
 	flushErr          error
 	writes            int
 	needle            string
@@ -73,6 +75,9 @@ type responsesLifecycleWriter struct {
 func (w *responsesLifecycleWriter) Write(p []byte) (int, error) {
 	w.writes++
 	if w.writes == w.failWrite {
+		if w.writeFailed != nil {
+			close(w.writeFailed)
+		}
 		return 0, w.writeErr
 	}
 	n, err := w.ResponseRecorder.Write(p)
@@ -216,6 +221,161 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				default:
 					t.Fatal("upstream body was not closed")
 				}
+			}
+		})
+	}
+}
+
+func TestResponsesSSERetryStreamBoundaries(t *testing.T) {
+	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
+	common.RetryTimes, constant.StreamingTimeout = 3, 5
+	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
+	const created = `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, data, block string
+	}{
+		{"empty", "", ""}, {"init-only", created, ""}, {"cancelled", created + failed, ""},
+		{"uninitialized", failed, "not_initialized"},
+		{"cancel-after-failure", failed, "client_cancelled"},
+		{"scanner-error", failed, "scanner_error"},
+		{"malformed", "data: broken\n\n" + failed, "invalid_json"},
+		{"frame-limit", strings.Repeat(created, 8) + failed, "frame_limit"},
+		{"byte-limit", strings.Replace(created, `"status"`, `"id":"`+strings.Repeat("a", 64<<10)+`","status"`, 1) + failed, "byte_limit"},
+		{"invalid-stream", "not an SSE field\n\ndata: broken\n\n" + failed, "malformed_sse"},
+		{"late-invalid-stream", failed + "bad field\n\n", "malformed_sse"},
+		{"earlier-event", `data: {"type":"private-event"}` + "\n\nbad field\n\n" + failed, "other_event"},
+		{"write-error", created + `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + failed, ""},
+		{"ping-error", created + failed, "ping_failed"},
+		{"extra-event", failed + created, "after_failure"}, {"duplicate-terminal", failed + failed, "multiple_terminals"},
+		{"heartbeat", created + failed + "data: [DONE]\n\n", ""},
+		{"id-mismatch", `data: {"type":"response.created","response":{"id":"first"}}` + "\n\n" + strings.Replace(failed, `"status"`, `"id":"second","status"`, 1), "response_id_mismatch"},
+		{"invalid-status", `data: {"type":"response.failed","response":{"status":500}}` + "\n\n", "invalid_response_status"},
+		{"unknown-terminal", `data: {"type":"response.done","response":{"status":"failed"}}` + "\n\n", "unclassified_event"},
+		{"excluded-category", `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"timeout","status":500}}}` + "\n\n", "excluded_category"},
+		{"error-field", `data: {"type":"response.failed","response":{"status":"failed","error":{"private":true}}}` + "\n\n", "unknown_error_field"},
+		{"event-field", `data: {"type":"response.failed","private":1,"response":{"status":"failed"}}` + "\n\n", "unknown_event_field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder()}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			switch tc.name {
+			case "cancelled":
+				cancel()
+			case "write-error":
+				writer.failWrite, writer.writeErr = 1, io.ErrClosedPipe
+			case "ping-error":
+				writer.failWrite, writer.writeErr, writer.writeFailed = 1, io.ErrClosedPipe, make(chan struct{})
+				stop := helper.StartStreamKeepAlive(c, time.Millisecond)
+				defer stop()
+				select {
+				case <-writer.writeFailed:
+				case <-time.After(time.Second):
+					t.Fatal("keepalive did not write")
+				}
+				stop()
+			case "heartbeat":
+				require.NoError(t, helper.PingData(c))
+			}
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 3}}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.data))}
+			switch tc.name {
+			case "uninitialized":
+				info.ResponsesSSERetry = nil
+			case "scanner-error", "cancel-after-failure":
+				body := &responsesLifecycleBody{data: strings.NewReader(tc.data), waiting: make(chan struct{}), closed: make(chan struct{})}
+				if tc.name == "scanner-error" {
+					body.readErr = io.ErrUnexpectedEOF
+				} else {
+					go func() {
+						<-body.waiting // the scanner has queued the failure
+						cancel()
+					}()
+				}
+				resp.Body = body
+			}
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.name == "heartbeat", info.ResponsesSSERetry != nil && info.ResponsesSSERetry.Retry)
+			if tc.block != "" {
+				failures := info.StreamStatus.ResponsesFailures()
+				require.Len(t, failures, 1)
+				assert.Equal(t, tc.block, failures[0].RetryBlockReason)
+				assert.Empty(t, service.RequestPolicy(c).Events())
+			}
+			switch tc.name {
+			case "empty":
+				assert.True(t, info.StreamStatus.EndedWithoutEvent())
+			case "heartbeat":
+				assert.Equal(t, ": PING\n\n", writer.Body.String())
+				assert.Nil(t, usage)
+			case "write-error":
+				assert.True(t, info.StreamStatus.HasErrors())
+			case "init-only":
+				assert.Contains(t, writer.Body.String(), "event: response.created")
+			case "cancelled", "cancel-after-failure":
+				assert.Empty(t, writer.Body.String())
+			case "unknown-terminal":
+				assert.Contains(t, writer.Body.String(), "event: response.done")
+			default:
+				assert.Contains(t, writer.Body.String(), "event: response.failed")
+			}
+		})
+	}
+}
+
+func TestResponsesSSERetryCacheOptions(t *testing.T) {
+	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
+	common.RetryTimes, constant.StreamingTimeout = 1, 5
+	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
+	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
+	const valid = `{"mode":"explicit","ttl":"30m"}`
+	for _, tc := range []struct {
+		name, value string
+		retry       bool
+	}{
+		{"required-only", valid, true}, {"nullable", "null", true},
+		{"wrong-level", valid, false}, {"array", "[]", false},
+		{"missing-mode", `{"ttl":"30m"}`, false}, {"missing-ttl", `{"mode":"implicit"}`, false},
+		{"bad-mode", `{"mode":"auto","ttl":"12h"}`, false}, {"bad-ttl", `{"mode":"explicit","ttl":"24h"}`, false},
+		{"wrong-type", `{"mode":{},"ttl":"12h"}`, false},
+		{"bad-id", `{"mode":"implicit","ttl":"12h","comparison_response_id":1}`, false},
+		{"extra-field", `{"mode":"implicit","ttl":"12h","extra":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := `{"type":"response.failed","response":{"status":"failed","prompt_cache_options":` + tc.value + `}}`
+			if tc.name == "wrong-level" {
+				data = `{"type":"response.failed","response":{"status":"failed"},"prompt_cache_options":` + tc.value + `}`
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 1}}
+			observations := 0
+			info.VendorToolUsage = func([]byte) map[string]int { observations++; return nil }
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + data + "\n\n"))}
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.retry, info.ResponsesSSERetry.Retry)
+			failures := info.StreamStatus.ResponsesFailures()
+			require.Len(t, failures, 1)
+			if tc.retry {
+				assert.Empty(t, failures[0].RetryBlockReason)
+				assert.Empty(t, w.Body.String())
+				assert.Zero(t, observations)
+				assert.Nil(t, usage)
+			} else {
+				assert.Equal(t, "invalid_cache_options", failures[0].RetryBlockReason)
+				assert.Equal(t, "event: response.failed\ndata: "+data+"\n\n", w.Body.String())
+				assert.Equal(t, 1, observations)
+				require.NotNil(t, usage)
+				assert.Zero(t, usage.TotalTokens)
 			}
 		})
 	}

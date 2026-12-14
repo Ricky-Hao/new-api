@@ -160,6 +160,7 @@ type RelayInfo struct {
 	IsClaudeBetaQuery                     bool // /v1/messages?beta=true
 	IsChannelTest                         bool // channel test request
 	RetryIndex                            int
+	ResponsesSSERetry                     *ResponsesSSERetry
 	LastError                             *types.NewAPIError
 	RuntimeHeadersOverride                map[string]any
 	UseRuntimeHeadersOverride             bool
@@ -1015,6 +1016,28 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
 		info.convOptions = options
 	}
 	return options
+}
+
+// ResponsesSSERetry is present only for native HTTP attempts owned by the relay loop.
+type ResponsesSSERetry struct {
+	Attempt   int
+	Remaining int
+	Retry     bool
+	History   []ResponsesFailure
+}
+
+// DiscardResponsesSSE clears the discarded stream's observations, keeping the
+// request start, billing reservation, routing and plugin history intact.
+func (info *RelayInfo) DiscardResponsesSSE() {
+	if retry := info.ResponsesSSERetry; len(retry.History) < 32 {
+		retry.History = append(retry.History, info.StreamStatus.ResponsesFailures()...)
+	}
+	info.StreamStatus = nil
+	info.ReceivedResponseCount = 0
+	info.isFirstResponse = true
+	info.FirstResponseTime = info.StartTime.Add(-time.Second)
+	info.ResponseModel = nil
+	info.LastError = nil
 }
 
 func (info *RelayInfo) IsFirstResponsePending() bool {

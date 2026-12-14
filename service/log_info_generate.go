@@ -172,7 +172,11 @@ func appendStreamStatus(relayInfo *relaycommon.RelayInfo, other *model.LogOther)
 		return
 	}
 	ss := relayInfo.StreamStatus
-	if failures := ss.ResponsesFailures(); len(failures) > 0 {
+	failures := ss.ResponsesFailures()
+	if retry := relayInfo.ResponsesSSERetry; retry != nil && len(retry.History) > 0 {
+		failures = slices.Concat(retry.History, failures)
+	}
+	if len(failures) > 0 {
 		other.SetAdmin("responses_failures", failures)
 	}
 	status := "ok"
