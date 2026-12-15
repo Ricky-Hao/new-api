@@ -6,7 +6,7 @@
 
 - 持久连接中断和历史隔离见 [`response-interrupt`](patches/response-interrupt/README.md)。
 - Responses SSE 和 WebSocket 失败的查询方法、字段及脱敏边界见 [`responses-failure-logs`](patches/responses-failure-logs/README.md)。
-- 原生 Responses SSE 在交付前重试的条件、`RESPONSES_SSE_RETRY_UNKNOWN` 开关及耗时风险见 [`responses-sse-retry`](patches/responses-sse-retry/README.md)。
+- 原生 Responses SSE 的交付前重试条件、`RESPONSES_SSE_RETRY_UNKNOWN` 开关、耗时风险和 `retry_block_reason` 排查方法见 [`responses-sse-retry`](patches/responses-sse-retry/README.md)。
 
 应用分支是可重建的版本快照，业务修改须回写补丁。增加其他补丁、回写修改、退役补丁、更新上游及从 rc.52 升级的注意事项见 [MAINTENANCE.md](MAINTENANCE.md)。
 
