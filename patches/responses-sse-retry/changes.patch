@@ -12,7 +12,7 @@ index e179360bfe7f27e16271e431158f4b50e77ce481..ee414b5c57164409c1c4f7b953a8dc7e
  # TLS / HTTP 跳过验证设置
  # TLS_INSECURE_SKIP_VERIFY=false
 diff --git a/controller/relay.go b/controller/relay.go
-index ed1038e9c65487e26cddc986e227717219e8b50d..c9d01ea46ad43a959be1ec2e470e504117872ab4 100644
+index ed1038e9c65487e26cddc986e227717219e8b50d..e136ec979410821ebebfa9645f1f5c16db43e0ca 100644
 --- a/controller/relay.go
 +++ b/controller/relay.go
 @@ -198,6 +198,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
@@ -32,20 +32,19 @@ index ed1038e9c65487e26cddc986e227717219e8b50d..c9d01ea46ad43a959be1ec2e470e5041
  
  	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
  		relayInfo.StreamStatus = nil
-@@ -227,6 +237,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -227,6 +237,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  			break
  		}
  		c.Request.Body = io.NopCloser(bodyStorage)
 +		if retry := relayInfo.ResponsesSSERetry; retry != nil {
 +			retry.Attempt = service.RequestPolicy(c).Attempts
 +			retry.Remaining = common.RetryTimes - retryParam.GetRetry()
-+			retry.Malformed = false
 +			retry.Retry = false
 +		}
  
  		// The request plugins' reply checks read the answer this attempt
  		// writes; without a reply instance nothing changes.
-@@ -242,6 +258,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+@@ -242,6 +257,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
  			newAPIError = relayHandler(c, relayInfo)
  		}
  		finishReply()
@@ -64,7 +63,7 @@ index ed1038e9c65487e26cddc986e227717219e8b50d..c9d01ea46ad43a959be1ec2e470e5041
  		if newAPIError == nil {
  			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 diff --git a/controller/responses_websocket_test.go b/controller/responses_websocket_test.go
-index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d2500b27eb7 100644
+index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..bc2b6e4cf6a99c08e915ce42a1004be84654fcb2 100644
 --- a/controller/responses_websocket_test.go
 +++ b/controller/responses_websocket_test.go
 @@ -18,6 +18,7 @@ import (
@@ -101,7 +100,30 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
  		Relay(c, types.RelayFormatOpenAIResponses)
  	})
  	gateway := httptest.NewServer(engine)
-@@ -1637,6 +1643,178 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+@@ -1580,6 +1586,9 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+ }
+ 
+ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
++	previous := common.RetryTimes
++	common.RetryTimes = 3
++	t.Cleanup(func() { common.RetryTimes = previous })
+ 	warnings := captureResponsesWarnings(t)
+ 	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+ 	var attempts atomic.Int32
+@@ -1627,8 +1636,10 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+ 	assert.Equal(t, "failed", other.Stream["response_status"])
+ 	assert.Equal(t, "eof", other.Stream["end_reason"])
+ 	require.Len(t, other.Admin.Failures, 2)
+-	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
+-	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
++	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"error","has_output":true,"reason":"upstream_failure","retry_block_reason":"output_event"}`, fixture.channel.Id), string(other.Admin.Failures[0]))
++	assert.JSONEq(t, fmt.Sprintf(`{"transport":"sse","channel_id":%d,"attempt":1,"http_status":200,"event":"response.failed","event_status":429,"code":"rate_limit_exceeded","error_type":"rate_limit_error","has_output":true,"reason":"rate_limit","retry_block_reason":"output_event"}`, fixture.channel.Id), string(other.Admin.Failures[1]))
++	assert.Equal(t, 2, strings.Count(lines, `"retry_block_reason":"output_event"`))
++	assert.NotContains(t, lines, "responses_sse_retry ")
+ 	userLogs, err := model.GetLogByTokenId(fixture.token.Id)
+ 	require.NoError(t, err)
+ 	require.Len(t, userLogs, 1)
+@@ -1637,6 +1648,317 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
  	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
  }
  
@@ -110,38 +132,49 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +	const progress = `{"type":"response.in_progress","response":{"id":"old","status":"in_progress"}}`
 +	const unknown = `{"type":"response.failed","response":{"id":"old","status":"failed","output":[],"usage":null,"error":{"code":"opaque_vendor_fault","type":"private-marker","message":"private-marker"}}}`
 +	const explicit = `{"type":"response.failed","response":{"status":"failed","error":{"http_status_code":"503"}}}`
++	const cacheCreated = `{"type":"response.created","sequence_number":0,"response":{"id":"old","status":"in_progress","output":[],"prompt_cache_options":{"mode":"implicit","ttl":"30m","comparison_response_id":null}}}`
++	const cacheFailed = `{"type":"response.failed","sequence_number":1,"response":{"id":"old","status":"failed","error":{"code":"server_error"},"prompt_cache_options":{"mode":"explicit","ttl":"12h","comparison_response_id":"private-marker"}}}`
 +	const success = `{"type":"response.created","response":{"id":"new","status":"in_progress"}}`
 +	const delta = `{"type":"response.output_text.delta","delta":"hello"}`
 +	const completed = `{"type":"response.completed","response":{"id":"new","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
 +	for _, tc := range []struct {
-+		name, enable, prefix, failure, decision string
-+		requests                                int
++		name, enable, prefix, failure, decision, block string
++		requests                                       int
 +	}{
-+		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", 2},
-+		{"off", "", created, unknown, "unknown_disabled", 1},
-+		{"exhaust", "true", created, unknown, "attempt_budget_exhausted", 4},
-+		{"strict", "true", created, unknown, "strict_session", 1},
-+		{"pinned", "true", "", explicit, "pinned_channel", 1},
-+		{"policy", "true", "", unknown, "status_not_retryable", 1},
-+		{"explicit", "false", "", explicit, "retry_status_matched", 2},
-+		{"category", "false", "", `{"type":"error","code":"server_error"}`, "retry_status_matched", 2},
-+		{"excluded", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":524,"type":"server_error"}}}`, "system_retry_exclusion", 1},
-+		{"code-exclusion", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bad_response_body"}}}`, "", 1},
-+		{"conflict", "true", "", `{"type":"response.failed","status":504,"response":{"status":"failed","error":{"status":500}}}`, "", 1},
-+		{"business", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":500,"code":"invalid_argument"}}}`, "", 1},
-+		{"policy-block", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"type":"prompt_blocked"}}}`, "", 1},
-+		{"context", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"message":"Maximum context length exceeded"}}}`, "", 1},
-+		{"delivered", "true", created + "\n" + delta, explicit, "", 1},
-+		{"tool", "true", `{"type":"response.function_call_arguments.delta","delta":"{}"}`, unknown, "", 1},
-+		{"reasoning", "true", `{"type":"response.reasoning_text.delta","delta":"thinking"}`, unknown, "", 1},
-+		{"image", "true", `{"type":"response.image_generation_call.in_progress"}`, unknown, "", 1},
-+		{"terminal-tool", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"function_call","status":"in_progress"}]}}`, "", 1},
-+		{"usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`, "", 1},
-+		{"vendor-usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"server_tool_use":{"web_search_requests":1}}}}`, "", 1},
-+		{"terminal-image", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"image_generation_call","result":"image"}]}}`, "", 1},
-+		{"terminal-reasoning", "true", "", `{"type":"response.failed","response":{"status":"failed","reasoning":{"encrypted_content":"sealed"}}}`, "", 1},
-+		{"incomplete", "true", created, `{"type":"response.incomplete","response":{"status":"incomplete"}}`, "", 1},
-+		{"invalid", "true", "", `{"type":"response.failed"}`, "", 1},
++		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", "", 2},
++		{"cache-created", "true", cacheCreated, unknown, "retry_status_matched", "", 2},
++		{"cache-failed", "false", "", cacheFailed, "retry_status_matched", "", 2},
++		{"cache-off", "false", cacheCreated, unknown, "unknown_disabled", "", 1},
++		{"mixed", "true", `{"type":"response.created","response":{"private-marker":"https://example.invalid/private"}}` + "\n" + delta, unknown, "retry_status_matched", "unknown_response_field", 2},
++		{"off", "", created, unknown, "unknown_disabled", "", 1},
++		{"exhaust", "true", created, unknown, "attempt_budget_exhausted", "", 4},
++		{"strict", "true", created, unknown, "strict_session", "", 1},
++		{"pinned", "true", "", explicit, "pinned_channel", "", 1},
++		{"policy", "true", "", unknown, "status_not_retryable", "", 1},
++		{"explicit", "false", "", explicit, "retry_status_matched", "", 2},
++		{"category", "false", "", `{"type":"error","code":"server_error"}`, "retry_status_matched", "", 2},
++		{"excluded", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":524,"type":"server_error"}}}`, "system_retry_exclusion", "", 1},
++		{"disabled", "true", "", cacheFailed, "", "retry_disabled", 1},
++		{"turn-header", "true", "", unknown, "", "turn_state_header", 1},
++		{"reasoning-header", "true", created, explicit, "", "reasoning_header", 1},
++		{"cache-extra", "true", "", strings.Replace(cacheFailed, `"ttl":`, `"private-marker":null,"ttl":`, 1), "", "invalid_cache_options", 1},
++		{"hosted-tools", "true", cacheCreated, `{"type":"response.failed","response":{"id":"old","status":"failed","tool_usage":{"web_search":{"num_requests":0}}}}`, "", "tool_usage", 1},
++		{"code-exclusion", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"code":"bad_response_body"}}}`, "", "excluded_code", 1},
++		{"conflict", "true", "", `{"type":"response.failed","status":504,"response":{"status":"failed","error":{"status":500}}}`, "", "status_conflict", 1},
++		{"business", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"status":500,"code":"invalid_argument"}}}`, "", "business_error", 1},
++		{"policy-block", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"type":"prompt_blocked"}}}`, "", "business_error", 1},
++		{"context", "true", "", `{"type":"response.failed","response":{"status":"failed","error":{"message":"Maximum context length exceeded"}}}`, "", "business_error", 1},
++		{"delivered", "true", created + "\n" + delta, explicit, "", "output_event", 1},
++		{"tool", "true", `{"type":"response.function_call_arguments.delta","delta":"private-marker"}`, unknown, "", "tool_event", 1},
++		{"reasoning", "true", `{"type":"response.reasoning_text.delta","delta":"thinking"}`, unknown, "", "reasoning_event", 1},
++		{"image", "true", `{"type":"response.image_generation_call.in_progress"}`, unknown, "", "image_event", 1},
++		{"terminal-tool", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"function_call","status":"in_progress"}]}}`, "", "response_output", 1},
++		{"usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`, "", "unsafe_usage", 1},
++		{"vendor-usage", "true", "", `{"type":"response.failed","response":{"status":"failed","usage":{"server_tool_use":{"web_search_requests":1}}}}`, "", "unsafe_usage", 1},
++		{"terminal-image", "true", "", `{"type":"response.failed","response":{"status":"failed","output":[{"type":"image_generation_call","result":"image"}]}}`, "", "response_output", 1},
++		{"terminal-reasoning", "true", "", `{"type":"response.failed","response":{"status":"failed","reasoning":{"encrypted_content":"sealed"}}}`, "", "invalid_text_or_reasoning", 1},
++		{"incomplete", "true", created, `{"type":"response.incomplete","response":{"status":"incomplete"}}`, "", "", 1},
++		{"invalid", "true", "", `{"type":"response.failed"}`, "", "missing_response", 1},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", tc.enable)
@@ -150,6 +183,8 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +			t.Cleanup(func() { common.RetryTimes, operation_setting.AutomaticRetryStatusCodeRanges = previous, ranges })
 +			if tc.name == "policy" {
 +				require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("503"))
++			} else if tc.name == "disabled" {
++				common.RetryTimes = 0
 +			}
 +			warnings := captureResponsesWarnings(t)
 +			expression, charge := `tier("request", fixed(0.002))`, 1000
@@ -183,7 +218,21 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +				w.Header().Set("Content-Type", "text/event-stream")
 +				events := failed
 +				attempt := attempts.Add(1)
-+				if attempt > 1 && tc.name != "exhaust" {
++				switch tc.name {
++				case "turn-header":
++					w.Header().Set("X-Codex-Turn-State", "private-marker")
++				case "reasoning-header":
++					w.Header().Add("X-Reasoning-Included", "")
++					w.Header().Add("X-Reasoning-Included", "private-marker")
++				case "mixed", "cache-failed":
++					var token model.Token
++					if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
++						assert.Equal(t, 2000, token.RemainQuota, "one reservation across attempts")
++					}
++				}
++				if tc.name == "mixed" && attempt == 1 {
++					events = []string{cacheFailed}
++				} else if attempt > 1 && tc.name != "exhaust" && tc.name != "mixed" {
 +					events = succeeded
 +				}
 +				for _, event := range events {
@@ -224,7 +273,8 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +			require.Equal(t, http.StatusOK, response.StatusCode)
 +			require.Equal(t, int32(tc.requests), attempts.Load())
 +			want := failed
-+			if tc.requests == 2 {
++			recovered := tc.requests == 2 && tc.block == ""
++			if recovered {
 +				want = succeeded
 +			}
 +			var expected strings.Builder
@@ -244,10 +294,79 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +			lines := warnings()
 +			assert.NotContains(t, lines+log.Other+log.Content, "private-marker")
 +			assert.NotContains(t, lines+log.Other+log.Content, "opaque_vendor_fault")
-+			if tc.decision != "" {
-+				assert.Contains(t, log.Other, tc.decision)
++			assert.NotContains(t, lines+log.Other+log.Content, "example.invalid")
++			model.FormatAdminLogs([]*model.Log{&log})
++			var other struct {
++				Admin struct {
++					Failures []map[string]any      `json:"responses_failures"`
++					Policy   []service.PolicyEvent `json:"request_policy"`
++				} `json:"admin_info"`
 +			}
-+			if tc.requests == 2 {
++			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
++			failures := tc.requests
++			if recovered || tc.name == "incomplete" {
++				failures--
++			}
++			require.Len(t, other.Admin.Failures, failures)
++			assert.Equal(t, failures, strings.Count(lines, "responses_failure "))
++			decisions := failures
++			if tc.block != "" {
++				decisions--
++				assert.Contains(t, lines, `"retry_block_reason":"`+tc.block+`"`)
++				assert.Contains(t, log.Other, "stream_not_successful")
++				tokenLogs, err := model.GetLogByTokenId(fixture.token.Id)
++				require.NoError(t, err)
++				userLogs, _, err := model.GetUserLogs(fixture.user.Id, model.LogFilter{}, 0, 5)
++				require.NoError(t, err)
++				require.Len(t, tokenLogs, 1)
++				require.Len(t, userLogs, 1)
++				public := tokenLogs[0].Other + userLogs[0].Other + body.String()
++				assert.NotContains(t, public, "retry_block_reason")
++				assert.NotContains(t, public, "responses_failures")
++				assert.NotContains(t, public, "policy_status")
++			} else {
++				assert.NotContains(t, lines+log.Other, "retry_block_reason")
++			}
++			for i, failure := range other.Admin.Failures {
++				assert.Equal(t, float64(i+1), failure["attempt"])
++				assert.Equal(t, float64(fixture.channel.Id), failure["channel_id"])
++				assert.Equal(t, float64(200), failure["http_status"])
++				if i == decisions {
++					assert.Equal(t, tc.block, failure["retry_block_reason"])
++				} else {
++					assert.NotContains(t, failure, "retry_block_reason")
++				}
++			}
++			assert.Equal(t, decisions, strings.Count(lines, "responses_sse_retry "))
++			var queries []service.PolicyEvent
++			for _, event := range other.Admin.Policy {
++				if event.PolicyBasis != "" {
++					queries = append(queries, event)
++				}
++			}
++			require.Len(t, queries, decisions)
++			if tc.decision != "" {
++				assert.Equal(t, tc.decision, queries[decisions-1].Decision.Reason)
++			}
++			for i, event := range queries {
++				basis, status := "unknown_fallback", 500
++				switch tc.name {
++				case "cache-failed", "mixed", "category":
++					basis = "error_category"
++				case "off", "cache-off":
++					basis, status = "unknown_disabled", 0
++				case "explicit", "pinned":
++					basis, status = "event_status", 503
++				case "excluded":
++					basis, status = "event_status", 524
++				}
++				assert.Equal(t, i+1, event.Attempt)
++				assert.Equal(t, basis, event.PolicyBasis)
++				assert.Equal(t, status, event.PolicyStatus)
++				assert.Equal(t, i+1 < tc.requests, event.Decision.Action == "retry")
++				assert.Contains(t, lines, fmt.Sprintf("responses_sse_retry attempt=%d channel_id=%d policy_basis=%s policy_status=%d action=%s reason=%s", i+1, fixture.channel.Id, basis, status, event.Decision.Action, event.Decision.Reason))
++			}
++			if recovered {
 +				assert.Contains(t, log.Other, "request_completed")
 +				assert.Equal(t, 1000, log.PromptTokens)
 +				assert.Equal(t, 1, log.CompletionTokens)
@@ -277,11 +396,53 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..62183b156850df368e469f6575fd6d25
 +	}
 +}
 +
++func TestResponsesSSERetryHTTPRefund(t *testing.T) {
++	previous := common.RetryTimes
++	common.RetryTimes = 1
++	t.Cleanup(func() { common.RetryTimes = previous })
++	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "false")
++	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
++	var attempts atomic.Int32
++	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
++		var token model.Token
++		if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
++			assert.Equal(t, 2000, token.RemainQuota)
++		}
++		if attempts.Add(1) == 1 {
++			w.Header().Set("Content-Type", "text/event-stream")
++			_, _ = fmt.Fprintln(w, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"},"prompt_cache_options":{"mode":"implicit","ttl":"30m"}}}`)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = fmt.Fprint(w, `{"error":{"type":"invalid_request_error","message":"final rejection"}}`)
++	}
++	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
++	require.NoError(t, err)
++	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
++	request.Header.Set("Content-Type", "application/json")
++	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
++	require.NoError(t, err)
++	body, err := io.ReadAll(response.Body)
++	require.NoError(t, err)
++	require.NoError(t, response.Body.Close())
++	require.Equal(t, int32(2), attempts.Load())
++	assert.Equal(t, http.StatusBadRequest, response.StatusCode)
++	assert.Contains(t, string(body), "final rejection")
++	assert.NotContains(t, string(body), "response.failed")
++	// Refund returns wallet funds before restoring the token asynchronously.
++	require.Eventually(t, func() bool {
++		var token model.Token
++		return model.DB.First(&token, fixture.token.Id).Error == nil && token.RemainQuota == 3000
++	}, 3*time.Second, 10*time.Millisecond)
++	assertResponsesWSAccounting(t, fixture, nil)
++}
++
  func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
  	for _, tc := range []struct {
  		name, code            string
 diff --git a/relay/channel/openai/relay_responses.go b/relay/channel/openai/relay_responses.go
-index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d11c0bc05d 100644
+index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..982aef2b039e969b287e162f1b4eaeccc0a30af8 100644
 --- a/relay/channel/openai/relay_responses.go
 +++ b/relay/channel/openai/relay_responses.go
 @@ -4,6 +4,7 @@ import (
@@ -292,16 +453,29 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
  
  	"github.com/QuantumNous/new-api/common"
  	"github.com/QuantumNous/new-api/constant"
-@@ -75,12 +76,23 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+@@ -75,12 +76,37 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
  	defer service.CloseResponseBodyGracefully(resp)
  
  	accumulator := service.NewResponsesUsageAccumulator(info)
 +	prefix := responsesSSEPrefix{accumulator: accumulator}
 +	var options []helper.StreamScannerOption
-+	if info.ResponsesSSERetry != nil && resp.StatusCode == http.StatusOK && common.RetryTimes > 0 &&
-+		resp.Header.Get("X-Codex-Turn-State") == "" && resp.Header.Get("X-Reasoning-Included") == "" {
++	switch {
++	case info.ResponsesSSERetry == nil:
++		prefix.block("not_initialized")
++	case resp.StatusCode != http.StatusOK:
++		prefix.block("http_status")
++	case common.RetryTimes <= 0:
++		prefix.block("retry_disabled")
++	case len(resp.Header.Values("X-Codex-Turn-State")) > 0:
++		prefix.block("turn_state_header")
++	case len(resp.Header.Values("X-Reasoning-Included")) > 0:
++		prefix.block("reasoning_header")
++	default:
 +		prefix.open = true
-+		options = append(options, helper.WithStreamPrefixTimeout(30*time.Second, func() error { return prefix.flush(c) }))
++		options = append(options, helper.WithStreamPrefix(30*time.Second, func() error {
++			prefix.block("prefix_timeout")
++			return prefix.flush(c)
++		}, func() { prefix.block("malformed_sse") }))
 +	}
  
  	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
@@ -309,6 +483,7 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
  		// 检查当前数据是否包含 completed 状态和 usage 信息
  		var streamResponse dto.ResponsesStreamResponse
  		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
++			prefix.block("invalid_json")
 +			if writeErr := prefix.flush(c); writeErr != nil {
 +				sr.Stop(writeErr)
 +				return
@@ -316,7 +491,7 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
  			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
  			sr.Error(err)
  			return
-@@ -89,7 +101,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+@@ -89,7 +115,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
  			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
  		}
  		info.ObserveResponsesEvent(c, &streamResponse, common.StringToByteSlice(data), resp.StatusCode, false)
@@ -335,7 +510,7 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
  		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
  			sr.Stop(err)
  			return
-@@ -98,7 +121,17 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
+@@ -98,7 +135,19 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
  			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
  			sr.Done()
  		}
@@ -344,7 +519,9 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
 +
 +	// All scanner and heartbeat writes have joined. Only a clean end with a
 +	// single, explicit failure and no committed events can discard the prefix.
-+	if prefix.open && prefix.failure && !info.ResponsesSSERetry.Malformed && prefix.shouldRetry(c, info) {
++	retry := prefix.open && prefix.failure && prefix.blockReason == "" && prefix.shouldRetry(c, info)
++	info.StreamStatus.LogResponsesSSEFailures(c, prefix.blockReason)
++	if retry {
 +		info.ResponsesSSERetry.Retry = true
 +		return nil, nil
 +	}
@@ -355,7 +532,7 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..af983ece9a799f0cd435c5f65d3563d1
  	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
  	info.StreamStatus.RequireTerminal()
 diff --git a/relay/channel/openai/relay_responses_billing_test.go b/relay/channel/openai/relay_responses_billing_test.go
-index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad2dc4cf38 100644
+index cf0f9336459cf8da21b811c66cc6a31f972015a0..28e6253cf1bd4888dfe681b4bb961fba2a26f42b 100644
 --- a/relay/channel/openai/relay_responses_billing_test.go
 +++ b/relay/channel/openai/relay_responses_billing_test.go
 @@ -18,6 +18,7 @@ import (
@@ -384,7 +561,7 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad
  		return 0, w.writeErr
  	}
  	n, err := w.ResponseRecorder.Write(p)
-@@ -221,6 +226,72 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
+@@ -221,6 +226,161 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
  	}
  }
  
@@ -396,14 +573,28 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad
 +	const created = `data: {"type":"response.created","response":{"status":"in_progress"}}` + "\n\n"
 +	const failed = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
 +	for _, tc := range []struct {
-+		name, data string
++		name, data, block string
 +	}{
-+		{"empty", ""}, {"init-only", created}, {"cancelled", created + failed},
-+		{"malformed", "data: broken\n\n" + failed}, {"frame-limit", strings.Repeat(created, 8) + failed},
-+		{"invalid-stream", "not an SSE field\n\n" + failed},
-+		{"write-error", created + `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + failed},
-+		{"ping-error", created + failed},
-+		{"extra-event", failed + created}, {"heartbeat", created + failed},
++		{"empty", "", ""}, {"init-only", created, ""}, {"cancelled", created + failed, ""},
++		{"uninitialized", failed, "not_initialized"},
++		{"cancel-after-failure", failed, "client_cancelled"},
++		{"scanner-error", failed, "scanner_error"},
++		{"malformed", "data: broken\n\n" + failed, "invalid_json"},
++		{"frame-limit", strings.Repeat(created, 8) + failed, "frame_limit"},
++		{"byte-limit", strings.Replace(created, `"status"`, `"id":"`+strings.Repeat("a", 64<<10)+`","status"`, 1) + failed, "byte_limit"},
++		{"invalid-stream", "not an SSE field\n\ndata: broken\n\n" + failed, "malformed_sse"},
++		{"late-invalid-stream", failed + "bad field\n\n", "malformed_sse"},
++		{"earlier-event", `data: {"type":"private-event"}` + "\n\nbad field\n\n" + failed, "other_event"},
++		{"write-error", created + `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n" + failed, ""},
++		{"ping-error", created + failed, "ping_failed"},
++		{"extra-event", failed + created, "after_failure"}, {"duplicate-terminal", failed + failed, "multiple_terminals"},
++		{"heartbeat", created + failed + "data: [DONE]\n\n", ""},
++		{"id-mismatch", `data: {"type":"response.created","response":{"id":"first"}}` + "\n\n" + strings.Replace(failed, `"status"`, `"id":"second","status"`, 1), "response_id_mismatch"},
++		{"invalid-status", `data: {"type":"response.failed","response":{"status":500}}` + "\n\n", "invalid_response_status"},
++		{"unknown-terminal", `data: {"type":"response.done","response":{"status":"failed"}}` + "\n\n", "unclassified_event"},
++		{"excluded-category", `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"timeout","status":500}}}` + "\n\n", "excluded_category"},
++		{"error-field", `data: {"type":"response.failed","response":{"status":"failed","error":{"private":true}}}` + "\n\n", "unknown_error_field"},
++		{"event-field", `data: {"type":"response.failed","private":1,"response":{"status":"failed"}}` + "\n\n", "unknown_event_field"},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			writer := &responsesLifecycleWriter{ResponseRecorder: httptest.NewRecorder()}
@@ -432,9 +623,30 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad
 +			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
 +				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 3}}
 +			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.data))}
++			switch tc.name {
++			case "uninitialized":
++				info.ResponsesSSERetry = nil
++			case "scanner-error", "cancel-after-failure":
++				body := &responsesLifecycleBody{data: strings.NewReader(tc.data), waiting: make(chan struct{}), closed: make(chan struct{})}
++				if tc.name == "scanner-error" {
++					body.readErr = io.ErrUnexpectedEOF
++				} else {
++					go func() {
++						<-body.waiting // the scanner has queued the failure
++						cancel()
++					}()
++				}
++				resp.Body = body
++			}
 +			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
 +			require.Nil(t, apiErr)
-+			assert.Equal(t, tc.name == "heartbeat", info.ResponsesSSERetry.Retry)
++			assert.Equal(t, tc.name == "heartbeat", info.ResponsesSSERetry != nil && info.ResponsesSSERetry.Retry)
++			if tc.block != "" {
++				failures := info.StreamStatus.ResponsesFailures()
++				require.Len(t, failures, 1)
++				assert.Equal(t, tc.block, failures[0].RetryBlockReason)
++				assert.Empty(t, service.RequestPolicy(c).Events())
++			}
 +			switch tc.name {
 +			case "empty":
 +				assert.True(t, info.StreamStatus.EndedWithoutEvent())
@@ -445,10 +657,64 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad
 +				assert.True(t, info.StreamStatus.HasErrors())
 +			case "init-only":
 +				assert.Contains(t, writer.Body.String(), "event: response.created")
-+			case "cancelled":
++			case "cancelled", "cancel-after-failure":
 +				assert.Empty(t, writer.Body.String())
++			case "unknown-terminal":
++				assert.Contains(t, writer.Body.String(), "event: response.done")
 +			default:
 +				assert.Contains(t, writer.Body.String(), "event: response.failed")
++			}
++		})
++	}
++}
++
++func TestResponsesSSERetryCacheOptions(t *testing.T) {
++	oldRetries, oldTimeout := common.RetryTimes, constant.StreamingTimeout
++	common.RetryTimes, constant.StreamingTimeout = 1, 5
++	t.Cleanup(func() { common.RetryTimes, constant.StreamingTimeout = oldRetries, oldTimeout })
++	t.Setenv("RESPONSES_SSE_RETRY_UNKNOWN", "true")
++	const valid = `{"mode":"explicit","ttl":"30m"}`
++	for _, tc := range []struct {
++		name, value string
++		retry       bool
++	}{
++		{"required-only", valid, true}, {"nullable", "null", true},
++		{"wrong-level", valid, false}, {"array", "[]", false},
++		{"missing-mode", `{"ttl":"30m"}`, false}, {"missing-ttl", `{"mode":"implicit"}`, false},
++		{"bad-mode", `{"mode":"auto","ttl":"12h"}`, false}, {"bad-ttl", `{"mode":"explicit","ttl":"24h"}`, false},
++		{"wrong-type", `{"mode":{},"ttl":"12h"}`, false},
++		{"bad-id", `{"mode":"implicit","ttl":"12h","comparison_response_id":1}`, false},
++		{"extra-field", `{"mode":"implicit","ttl":"12h","extra":null}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			data := `{"type":"response.failed","response":{"status":"failed","prompt_cache_options":` + tc.value + `}}`
++			if tc.name == "wrong-level" {
++				data = `{"type":"response.failed","response":{"status":"failed"},"prompt_cache_options":` + tc.value + `}`
++			}
++			w := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(w)
++			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
++			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
++				ResponsesSSERetry: &relaycommon.ResponsesSSERetry{Attempt: 1, Remaining: 1}}
++			observations := 0
++			info.VendorToolUsage = func([]byte) map[string]int { observations++; return nil }
++			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + data + "\n\n"))}
++			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
++			require.Nil(t, apiErr)
++			assert.Equal(t, tc.retry, info.ResponsesSSERetry.Retry)
++			failures := info.StreamStatus.ResponsesFailures()
++			require.Len(t, failures, 1)
++			if tc.retry {
++				assert.Empty(t, failures[0].RetryBlockReason)
++				assert.Empty(t, w.Body.String())
++				assert.Zero(t, observations)
++				assert.Nil(t, usage)
++			} else {
++				assert.Equal(t, "invalid_cache_options", failures[0].RetryBlockReason)
++				assert.Equal(t, "event: response.failed\ndata: "+data+"\n\n", w.Body.String())
++				assert.Equal(t, 1, observations)
++				require.NotNil(t, usage)
++				assert.Zero(t, usage.TotalTokens)
 +			}
 +		})
 +	}
@@ -459,15 +725,17 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..6bb2bd03673c59a4d060c4523c6c26ad
  	operation_setting.SetToolPriceForTest("priced_fn", 5.0)
 diff --git a/relay/channel/openai/responses_sse_retry.go b/relay/channel/openai/responses_sse_retry.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8003cbae2
+index 0000000000000000000000000000000000000000..f68029413c6d1346ce8ad48f5e07828b8e75c9e7
 --- /dev/null
 +++ b/relay/channel/openai/responses_sse_retry.go
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,418 @@
 +package openai
 +
 +import (
 +	"errors"
++	"maps"
 +	"net/http"
++	"slices"
 +	"strconv"
 +	"strings"
 +
@@ -498,6 +766,16 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +	id             string
 +	eventStatus    int
 +	categoryStatus int
++	blockReason    string
++}
++
++// The first disqualifier can precede the failure by many events. Only fixed
++// labels may reach the failure log. Never use an upstream key or value here.
++func (p *responsesSSEPrefix) block(reason string) bool {
++	if p.blockReason == "" {
++		p.blockReason = reason
++	}
++	return false
 +}
 +
 +func (p *responsesSSEPrefix) flush(c *gin.Context) error {
@@ -514,16 +792,31 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +}
 +
 +func (p *responsesSSEPrefix) hold(event *dto.ResponsesStreamResponse, data string) bool {
-+	if p.failure || len(p.frames) >= 8 || len(data) > (64<<10)-p.bytes {
-+		return false
++	switch {
++	case p.failure:
++		switch event.Type {
++		case "error", "response.error", "response.failed", "response.done", "response.completed", "response.incomplete", "response.cancelled", "response.canceled":
++			return p.block("multiple_terminals")
++		}
++		return p.block("after_failure")
++	case len(p.frames) >= 8:
++		return p.block("frame_limit")
++	case len(data) > (64<<10)-p.bytes:
++		return p.block("byte_limit")
 +	}
 +	var status string
 +	if r := event.Response; r != nil {
 +		if len(r.Status) != 0 && common.Unmarshal(r.Status, &status) != nil {
-+			return false
++			return p.block("invalid_response_status")
 +		}
-+		if len(r.Output) > 0 || r.IncompleteDetails != nil || (p.id != "" && r.ID != "" && p.id != r.ID) {
-+			return false
++		if len(r.Output) > 0 {
++			return p.block("response_output")
++		}
++		if r.IncompleteDetails != nil {
++			return p.block("incomplete_details")
++		}
++		if p.id != "" && r.ID != "" && p.id != r.ID {
++			return p.block("response_id_mismatch")
 +		}
 +		if r.ID != "" {
 +			p.id = r.ID
@@ -531,29 +824,47 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +	}
 +	switch event.Type {
 +	case "response.created", "response.in_progress", "response.queued":
-+		if event.Response == nil || (status != "" && status != "queued" && status != "in_progress") {
-+			return false
++		if event.Response == nil {
++			return p.block("missing_response")
++		}
++		if status != "" && status != "queued" && status != "in_progress" {
++			return p.block("initial_status")
 +		}
 +	case "response.failed", "response.done", "response.completed":
 +		if event.Response == nil {
-+			return false
++			return p.block("missing_response")
 +		}
 +		if status != "failed" && !(event.Type == "response.failed" && status == "" && event.Response.Error != nil) {
-+			return false
++			return p.block("terminal_status")
 +		}
 +		p.failure = true
 +	case "error", "response.error":
 +		if status != "" && status != "failed" {
-+			return false
++			return p.block("terminal_status")
 +		}
 +		p.failure = true
++	case "response.incomplete", "response.cancelled", "response.canceled":
++		return p.block("other_terminal")
 +	default:
-+		return false
++		switch {
++		case strings.HasPrefix(event.Type, "response.reasoning_"):
++			return p.block("reasoning_event")
++		case strings.HasPrefix(event.Type, "response.image_generation_call."):
++			return p.block("image_event")
++		case strings.Contains(event.Type, "_call.") || strings.Contains(event.Type, "_call_"):
++			return p.block("tool_event")
++		case strings.HasPrefix(event.Type, "response.output_"), strings.HasPrefix(event.Type, "response.content_part."), strings.HasPrefix(event.Type, "response.refusal."):
++			return p.block("output_event")
++		}
++		return p.block("other_event")
 +	}
 +	// Inspect the original envelope. DTOs can drop vendor fields, and the
 +	// diagnostic allowlist deliberately hides untrusted codes and types.
 +	var raw map[string]any
-+	if common.UnmarshalJsonStr(data, &raw) != nil || !p.safeEnvelope(raw, false) {
++	if common.UnmarshalJsonStr(data, &raw) != nil {
++		return p.block("invalid_envelope")
++	}
++	if !p.safeEnvelope(raw, false) {
 +		return false
 +	}
 +	p.frames = append(p.frames, responsesSSEFrame{event, data})
@@ -564,69 +875,106 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +// Only metadata, request settings, empty output and zero-valued usage can
 +// precede a replay. In particular, even an unfinished output item counts.
 +func (p *responsesSSEPrefix) safeEnvelope(fields map[string]any, response bool) bool {
-+	for key, value := range fields {
++	// A frame may violate multiple rules. Map iteration must not choose the label.
++	for _, key := range slices.Sorted(maps.Keys(fields)) {
++		value := fields[key]
++		if key == "prompt_cache_options" {
++			if !response || !safePromptCacheOptions(value) {
++				return p.block("invalid_cache_options")
++			}
++			continue
++		}
 +		if value == nil {
 +			continue
 +		}
 +		switch key {
 +		case "response":
 +			r, ok := value.(map[string]any)
-+			if response || !ok || !p.safeEnvelope(r, true) {
++			if response || !ok {
++				return p.block("invalid_response")
++			}
++			if !p.safeEnvelope(r, true) {
 +				return false
 +			}
 +		case "output":
 +			if items, ok := value.([]any); !ok || len(items) != 0 {
-+				return false
++				return p.block("response_output")
 +			}
++		case "tool_usage":
++			return p.block("tool_usage")
 +		case "usage":
 +			if !zeroResponsesUsage(value) {
-+				return false
++				return p.block("unsafe_usage")
 +			}
 +		case "error":
 +			err, ok := value.(map[string]any)
-+			if !p.failure || !ok || !p.safeError(err, true) {
++			if !p.failure || !ok {
++				return p.block("invalid_error")
++			}
++			if !p.safeError(err, true) {
 +				return false
 +			}
 +		case "response_id":
 +			if id, ok := value.(string); !ok || p.id != "" && p.id != id {
-+				return false
++				return p.block("response_id_mismatch")
 +			}
 +		case "type", "sequence_number", "event_id", "id", "object", "created_at", "completed_at", "model", "obfuscation", "status":
 +		case "status_code", "http_status", "http_status_code", "code", "error_code", "error_type", "message", "param":
 +			if !p.failure {
-+				return false
++				return p.block("unexpected_error_field")
 +			}
 +		case "reasoning", "text":
 +			config, ok := value.(map[string]any)
 +			if !response || !ok {
-+				return false
++				return p.block("invalid_text_or_reasoning")
 +			}
 +			for k, v := range config {
 +				switch k {
 +				case "effort", "verbosity", "format", "generate_summary":
 +				case "summary":
 +					if v != nil && v != "auto" && v != "concise" && v != "detailed" {
-+						return false
++						return p.block("invalid_text_or_reasoning")
 +					}
 +				default:
-+					return false
++					return p.block("invalid_text_or_reasoning")
 +				}
 +			}
 +		case "background":
 +			if value != false {
-+				return false
++				return p.block("background")
 +			}
 +		case "conversation", "instructions", "max_output_tokens", "max_tool_calls", "metadata", "parallel_tool_calls",
 +			"previous_response_id", "prompt", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "service_tier",
 +			"store", "temperature", "tool_choice", "tools", "top_logprobs", "top_p", "truncation", "user", "context_management":
 +			if !response {
-+				return false
++				return p.block("misplaced_setting")
 +			}
 +		default:
-+			return false
++			if response {
++				return p.block("unknown_response_field")
++			}
++			return p.block("unknown_event_field")
 +		}
 +	}
 +	return !p.failure || p.safeError(fields, false)
++}
++
++// Response.prompt_cache_options describes applied settings, not cache usage.
++func safePromptCacheOptions(value any) bool {
++	if value == nil {
++		return true
++	}
++	options, ok := value.(map[string]any)
++	if !ok || (options["mode"] != "implicit" && options["mode"] != "explicit") ||
++		(options["ttl"] != "30m" && options["ttl"] != "12h") {
++		return false
++	}
++	id, present := options["comparison_response_id"]
++	if !present {
++		return len(options) == 2
++	}
++	_, isString := id.(string)
++	return len(options) == 3 && (id == nil || isString)
 +}
 +
 +func zeroResponsesUsage(value any) bool {
@@ -649,14 +997,15 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +var responsesErrorSeparators = strings.NewReplacer(" ", "_", "-", "_", ".", "_")
 +
 +func (p *responsesSSEPrefix) safeError(fields map[string]any, nested bool) bool {
-+	for key, value := range fields {
++	for _, key := range slices.Sorted(maps.Keys(fields)) {
++		value := fields[key]
 +		if value == nil {
 +			continue
 +		}
 +		switch key {
 +		case "param":
 +			if value != "" {
-+				return false
++				return p.block("error_param")
 +			}
 +		case "type":
 +			if !nested {
@@ -678,25 +1027,28 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +					status = int(v)
 +				}
 +			}
-+			if status < 400 || status > 599 || p.eventStatus != 0 && p.eventStatus != status {
-+				return false
++			if status < 400 || status > 599 {
++				return p.block("invalid_error_status")
++			}
++			if p.eventStatus != 0 && p.eventStatus != status {
++				return p.block("status_conflict")
 +			}
 +			p.eventStatus = status
 +			continue
 +		default:
 +			if nested {
-+				return false
++				return p.block("unknown_error_field")
 +			}
 +			continue
 +		}
 +		text, ok := value.(string)
 +		if !ok {
-+			return false
++			return p.block("invalid_error")
 +		}
 +		label := strings.ToLower(strings.TrimSpace(text))
 +		label = responsesErrorSeparators.Replace(label)
 +		if operation_setting.IsAlwaysSkipRetryCode(types.ErrorCode(label)) {
-+			return false
++			return p.block("excluded_code")
 +		}
 +		for _, blocked := range []string{
 +			"invalid", "unsupported", "not_supported", "argument", "parameter", "bad_request", "unprocessable", "validation",
@@ -705,7 +1057,7 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +			"not_found", "not_active", "already_completed", "cancel", "incomplete", "malformed", "bad_image", "image_parse", "empty_image", "参数", "上下文", "内容审核", "敏感词",
 +		} {
 +			if strings.Contains(label, blocked) {
-+				return false
++				return p.block("business_error")
 +			}
 +		}
 +		if key == "message" {
@@ -731,7 +1083,7 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +			}
 +		}
 +		if status != 0 && status != 500 && p.categoryStatus != 0 && p.categoryStatus != 500 && status != p.categoryStatus {
-+			return false
++			return p.block("category_conflict")
 +		}
 +		if status != 0 && (p.categoryStatus == 0 || status != 500) {
 +			p.categoryStatus = status
@@ -743,22 +1095,37 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +func (p *responsesSSEPrefix) shouldRetry(c *gin.Context, info *relaycommon.RelayInfo) bool {
 +	stream := info.StreamStatus
 +	failures := stream.ResponsesFailures()
-+	if len(failures) != 1 || failures[0].HasOutput || failures[0].EventStatus != p.eventStatus ||
-+		stream.HasErrors() || c.Request.Context().Err() != nil || c.GetBool("stream_ping_failed") ||
-+		(stream.EndReason != relaycommon.StreamEndReasonEOF && stream.EndReason != relaycommon.StreamEndReasonDone) {
-+		return false
++	switch {
++	case len(failures) != 1:
++		return p.block("failure_count")
++	case failures[0].HasOutput:
++		return p.block("observed_output")
++	case failures[0].EventStatus != p.eventStatus:
++		return p.block("status_mismatch")
++	case c.Request.Context().Err() != nil || stream.EndReason == relaycommon.StreamEndReasonClientGone:
++		return p.block("client_cancelled")
++	case c.GetBool("stream_ping_failed") || stream.EndReason == relaycommon.StreamEndReasonPingFail:
++		return p.block("ping_failed")
++	case stream.HasErrors():
++		return p.block("stream_error")
++	case stream.EndReason == relaycommon.StreamEndReasonScannerErr:
++		return p.block("scanner_error")
++	case stream.EndReason == relaycommon.StreamEndReasonTimeout:
++		return p.block("stream_timeout")
++	case stream.EndReason != relaycommon.StreamEndReasonEOF && stream.EndReason != relaycommon.StreamEndReasonDone:
++		return p.block("abnormal_end")
 +	}
 +	failure := failures[0]
 +	status, basis := p.eventStatus, "event_status"
 +	if status != 0 && operation_setting.IsAlwaysSkipRetryStatusCode(p.categoryStatus) {
-+		return false
++		return p.block("excluded_category")
 +	}
 +	if status == 0 {
 +		status, basis = p.categoryStatus, "error_category"
 +	}
 +	if status == 0 {
 +		if failure.Event != "response.failed" {
-+			return false
++			return p.block("unclassified_event")
 +		}
 +		basis = "unknown_disabled"
 +		if common.GetEnvOrDefaultBool("RESPONSES_SSE_RETRY_UNKNOWN", false) {
@@ -781,7 +1148,7 @@ index 0000000000000000000000000000000000000000..79c6eabe76c5fe40471f6069fac5d9b8
 +	return decision.Action == "retry"
 +}
 diff --git a/relay/common/relay_info.go b/relay/common/relay_info.go
-index 8559d06db33562068673c929340e546e3ec76414..b3130527c32a4196c56126464c3fb98ba12ca315 100644
+index 8559d06db33562068673c929340e546e3ec76414..db14f16ade82c7bad07abf443b27b5c5f1ddf30d 100644
 --- a/relay/common/relay_info.go
 +++ b/relay/common/relay_info.go
 @@ -160,6 +160,7 @@ type RelayInfo struct {
@@ -792,7 +1159,7 @@ index 8559d06db33562068673c929340e546e3ec76414..b3130527c32a4196c56126464c3fb98b
  	LastError                             *types.NewAPIError
  	RuntimeHeadersOverride                map[string]any
  	UseRuntimeHeadersOverride             bool
-@@ -1017,6 +1018,29 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
+@@ -1017,6 +1018,28 @@ func (info *RelayInfo) ConvOptions() *convmeta.Options {
  	return options
  }
  
@@ -800,7 +1167,6 @@ index 8559d06db33562068673c929340e546e3ec76414..b3130527c32a4196c56126464c3fb98b
 +type ResponsesSSERetry struct {
 +	Attempt   int
 +	Remaining int
-+	Malformed bool // scanner owner writes, retry policy reads after join
 +	Retry     bool
 +	History   []ResponsesFailure
 +}
@@ -823,10 +1189,40 @@ index 8559d06db33562068673c929340e546e3ec76414..b3130527c32a4196c56126464c3fb98b
  	return info != nil && info.isFirstResponse
  }
 diff --git a/relay/common/responses_diagnostics.go b/relay/common/responses_diagnostics.go
-index e7a3b0eff859761cfa1d4b5115b2e23c9a7fb07c..f8e9777abba138462a1af7749d54f0f6d4589120 100644
+index e7a3b0eff859761cfa1d4b5115b2e23c9a7fb07c..18ce6d97116718f86f0dc34cb44bfd8386816a6c 100644
 --- a/relay/common/responses_diagnostics.go
 +++ b/relay/common/responses_diagnostics.go
-@@ -61,6 +61,8 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
+@@ -16,17 +16,18 @@ import (
+ 
+ // ResponsesFailure is safe for the server log and the admin projection only.
+ type ResponsesFailure struct {
+-	Transport   string `json:"transport"`
+-	ChannelID   int    `json:"channel_id"`
+-	Attempt     int    `json:"attempt"`
+-	HTTPStatus  int    `json:"http_status,omitempty"`
+-	Event       string `json:"event"`
+-	EventStatus int    `json:"event_status,omitempty"`
+-	Code        string `json:"code,omitempty"`
+-	ErrorType   string `json:"error_type,omitempty"`
+-	Reason      string `json:"reason"`
+-	HasOutput   bool   `json:"has_output"`
+-	Rejected    bool   `json:"rejected,omitempty"`
++	Transport        string `json:"transport"`
++	ChannelID        int    `json:"channel_id"`
++	Attempt          int    `json:"attempt"`
++	HTTPStatus       int    `json:"http_status,omitempty"`
++	Event            string `json:"event"`
++	EventStatus      int    `json:"event_status,omitempty"`
++	Code             string `json:"code,omitempty"`
++	ErrorType        string `json:"error_type,omitempty"`
++	Reason           string `json:"reason"`
++	HasOutput        bool   `json:"has_output"`
++	Rejected         bool   `json:"rejected,omitempty"`
++	RetryBlockReason string `json:"retry_block_reason,omitempty"`
+ }
+ 
+ func (s *StreamStatus) ResponsesFailures() []ResponsesFailure {
+@@ -61,6 +62,8 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
  	}
  	if httpStatus == http.StatusSwitchingProtocols {
  		failure.Transport = "websocket"
@@ -835,6 +1231,34 @@ index e7a3b0eff859761cfa1d4b5115b2e23c9a7fb07c..f8e9777abba138462a1af7749d54f0f6
  	}
  	failure.readError(raw)
  	// Some providers send both error and response.failed. Bound repeats per attempt.
+@@ -71,6 +74,27 @@ func (info *RelayInfo) ObserveResponsesEvent(ctx context.Context, event *dto.Res
+ 	}
+ 	s.responsesFailures = append(s.responsesFailures, failure)
+ 	s.mu.Unlock()
++	if failure.Transport == "websocket" {
++		failure.log(ctx)
++	}
++}
++
++// SSE observation precedes prefix validation. Finalize once after the scanner
++// joins, so deduplication, the warning and the admin record agree even when a
++// later frame or the stream ending disqualifies an otherwise safe failure.
++func (s *StreamStatus) LogResponsesSSEFailures(ctx context.Context, blockReason string) {
++	s.mu.Lock()
++	for i := range s.responsesFailures {
++		s.responsesFailures[i].RetryBlockReason = blockReason
++	}
++	failures := slices.Clone(s.responsesFailures)
++	s.mu.Unlock()
++	for _, failure := range failures {
++		failure.log(ctx)
++	}
++}
++
++func (failure ResponsesFailure) log(ctx context.Context) {
+ 	data, _ := common.Marshal(failure)
+ 	logger.LogWarn(ctx, common.LogText("responses_failure %s", data))
+ }
 diff --git a/relay/helper/common.go b/relay/helper/common.go
 index 49c651c02b2b05edd8834395b361f80fda32cf4d..3a5cbce406bdead044129c39b181aaf37956dcf0 100644
 --- a/relay/helper/common.go
@@ -883,28 +1307,30 @@ index 49c651c02b2b05edd8834395b361f80fda32cf4d..3a5cbce406bdead044129c39b181aaf3
  			}
  		}
 diff --git a/relay/helper/stream_scanner.go b/relay/helper/stream_scanner.go
-index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d0f5a315b 100644
+index 32d4e72829ba6f1b5364608feac3ab38b63527c7..fb90db545d4f1919ed588b844d7365e71a7ce7ba 100644
 --- a/relay/helper/stream_scanner.go
 +++ b/relay/helper/stream_scanner.go
-@@ -125,6 +125,17 @@ type StreamScannerOption func(*streamScannerConfig)
+@@ -125,6 +125,19 @@ type StreamScannerOption func(*streamScannerConfig)
  
  type streamScannerConfig struct {
  	isFirstResponse func(data string) bool
 +	prefixTimeout   time.Duration
 +	flushPrefix     func() error
++	onMalformed     func()
 +}
 +
-+// WithStreamPrefixTimeout bounds the delay of withheld data even if the
++// WithStreamPrefix bounds the delay of withheld data even if the
 +// upstream sends only comments. The stream owner serializes the flush with
 +// both data and ping writes, starting the clock at the first data frame.
-+func WithStreamPrefixTimeout(timeout time.Duration, flush func() error) StreamScannerOption {
++func WithStreamPrefix(timeout time.Duration, flush func() error, onMalformed func()) StreamScannerOption {
 +	return func(cfg *streamScannerConfig) {
 +		cfg.prefixTimeout, cfg.flushPrefix = timeout, flush
++		cfg.onMalformed = onMalformed
 +	}
  }
  
  // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
-@@ -234,6 +245,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -234,6 +247,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			defer func() {
  				if r := recover(); r != nil {
  					logger.LogError(c, common.LogText("ping goroutine panic: %v", r))
@@ -912,7 +1338,7 @@ index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d
  					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPanic, fmt.Errorf("ping panic: %v", r))
  					stop()
  				}
-@@ -256,6 +268,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -256,6 +270,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  						err = PingData(c)
  					}()
  					if err != nil {
@@ -920,7 +1346,7 @@ index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d
  						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
  						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
  						return
-@@ -289,11 +302,32 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -289,11 +304,36 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			stop()
  			wg.Done()
  		}()
@@ -934,11 +1360,15 @@ index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d
 +				if !ok {
 +					return
 +				}
++				if data == "" {
++					cfg.onMalformed()
++					continue
++				}
 +				if cfg.flushPrefix != nil && deadline == nil {
 +					deadline = time.After(cfg.prefixTimeout)
 +				}
 +			case <-deadline:
-+				// Empty frames never enter dataChan.
++				// No new data. Flush the prefix under the same write lock.
 +			}
  			sr.reset()
  			func() {
@@ -954,12 +1384,29 @@ index 32d4e72829ba6f1b5364608feac3ab38b63527c7..067959eb928943863f51ceef642c801d
  				dataHandler(data, sr)
  			}()
  			if sr.IsStopped() {
-@@ -335,6 +369,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+@@ -316,6 +356,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
+ 			wg.Done()
+ 		}()
+ 
++		reportMalformed := cfg.onMalformed != nil
+ 		for scanner.Scan() {
+ 			// 检查是否需要停止
+ 			select {
+@@ -335,6 +376,18 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
  			if !hasDataPrefix && data != "[DONE]" {
  				field, _, _ := strings.Cut(data, ":")
  				sseField := field == "" || field == "event" || field == "id" || field == "retry"
-+				if !sseField && info.ResponsesSSERetry != nil {
-+					info.ResponsesSSERetry.Malformed = true
++				if !sseField && reportMalformed {
++					// Empty data never enters the queue. Use one marker so the data
++					// owner sees the anomaly in wire order even if scanning runs ahead.
++					reportMalformed = false
++					select {
++					case dataChan <- "":
++					case <-ctx.Done():
++						return
++					case <-stopChan:
++						return
++					}
 +				}
  				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText {
  					if nonEventText.Len() > 0 {

@@ -4,7 +4,7 @@
   "base": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
   "application": {
     "ref": "65e80c796ab47c42e0e37a27fddf6bf21c6f6b11",
-    "branch": "upstream-65e80c796-patchset-2"
+    "branch": "upstream-65e80c796-patchset-3"
   },
   "patches": [
     {
