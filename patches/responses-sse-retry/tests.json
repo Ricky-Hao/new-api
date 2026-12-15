@@ -1,18 +1,25 @@
 {
   "checks": [
     {
-      "name": "Native Responses SSE cache options, first retry block per attempt, policy, delivery, settlement and refund",
+      "name": "Native Responses SSE provider keepalives, image and cache settings, first block, policy, delivery, settlement and refund",
       "tier": "focused",
       "cwd": ".",
-      "requires": ["go.mod", "controller/responses_websocket_test.go", "relay/channel/openai/responses_sse_retry.go", "relay/common/responses_diagnostics.go", "service/log_info_generate.go"],
-      "command": ["go", "test", "./controller", "-run", "^TestResponses(SSERetry|SSERetryHTTPRefund|HTTPHealthCountsFinalResult)$", "-count=1", "-v"]
+      "requires": ["go.mod", "controller/responses_websocket_test.go", "relay/channel/openai/responses_sse_retry.go", "relay/common/responses_diagnostics.go", "relay/requestplugin/reply.go", "service/log_info_generate.go"],
+      "command": ["go", "test", "./controller", "-run", "^TestResponses(SSERetry|SSERetryReplyPing|SSERetryHTTPRefund|HTTPHealthCountsFinalResult)$", "-count=1", "-v"]
     },
     {
-      "name": "Responses SSE cache option validation, prefix release, abnormal stream endings and keepalive handoff",
+      "name": "Responses reply masking and report capture with SSE comments",
       "tier": "focused",
       "cwd": ".",
-      "requires": ["relay/channel/openai/relay_responses_billing_test.go", "relay/helper/stream_scanner_test.go"],
-      "command": ["go", "test", "./relay/channel/openai", "./relay/helper", "-run", "^Test(ResponsesSSERetry(StreamBoundaries|CacheOptions)|StreamScannerHandler_RequestKeepAliveHandoff)$", "-count=1", "-v"]
+      "requires": ["relay/requestplugin/requestplugin_test.go", "relay/requestplugin/report.go"],
+      "command": ["go", "test", "./relay/requestplugin", "-run", "^Test(ReplyRewritesResponsesFullTexts|ReportResponses)$", "-count=1", "-v"]
+    },
+    {
+      "name": "Responses SSE strict wire envelopes, extension diagnostics, prefix deadline, abnormal endings and ping writes",
+      "tier": "focused",
+      "cwd": ".",
+      "requires": ["relay/channel/openai/relay_responses.go", "relay/channel/openai/relay_responses_billing_test.go", "relay/helper/stream_scanner.go", "relay/helper/stream_scanner_test.go"],
+      "command": ["go", "test", "./relay/channel/openai", "./relay/helper", "-run", "^Test(ResponsesSSERetry(StreamBoundaries|PrefixTimeout|CacheOptions)|StreamScannerHandler_RequestKeepAliveHandoff)$", "-count=1", "-v"]
     }
   ]
 }
