@@ -10,6 +10,8 @@
 
 ## 记录边界
 
+完整清单中的后续组还为原生 SSE 补充[保活拒绝条件与失败终态](../responses-sse-retry/README.md#保活拒绝条件与失败终态)。这些字段只在对应的失败诊断中出现。
+
 原生 Responses 事件包括 `error`、`response.error`、`response.failed`，以及 `response.done`、`response.completed`、`response.incomplete` 中显式的 `response.status=failed`。每次尝试最多保留四条不同诊断。旧响应、可归属的控制错误、中断回执、正常取消及单纯断流都不作为当前失败事件。握手失败、无法解码的帧和其他协议转换路径仍用原有日志。
 
 按 `response.error`、`error`、`response`、顶层的顺序提取字段。`code` 和 `error_type` 只保留代码内白名单中的固定标识，其他值省略。`reason` 只用消息开头最多 256 字节判断限流、超时、过载或上下文限制，无法分类时用安全标识或 `upstream_failure`。不保存原消息、帧、模型输出、工具参数、请求体、凭据或 URL。分类只供排查，不证明根因。无需开启调试或主动制造故障。

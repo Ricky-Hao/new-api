@@ -69,6 +69,23 @@
 
 只有选渠和 `stop/stream_not_successful` 时，先查同次失败的拦截码。同一帧有多个扩展时按键排序检查，只记录固定类别。旧版 `other_event`、`unknown_response_field` 可能来自更早的创建帧或通知，不能反推具体事件、字段或新码。`has_output=false` 只描述已识别的输出，无法排除工具、用量和未知字段风险。单凭 HTTP 200、EOF、耗时、字节数、零用量或缺少事件状态，无法还原上游帧、认定上游 HTTP 500 或授权重试。原始输入、输出、消息、头值和未知键名均不写入新增诊断。普通用户和令牌日志不含管理员字段，无需开启原始帧调试。
 
+### 保活拒绝条件与失败终态
+
+仅当本次尝试的首次拦截为 `retry_block_reason=invalid_keepalive` 时，`responses_failure` WARN 和管理员 `responses_failures` 才附带以下两个字段。`keepalive_type` 只取 `keepalive`、`ping`、`response.ping`、`response.heartbeat`。`keepalive_issue` 记录首个命中的条件。同次尝试的不同失败共用这两个字段，后续通知不会覆盖它们。没有协议失败就不写这类诊断。
+
+| `keepalive_issue` | 判定依据 |
+| --- | --- |
+| `decode_failed` | 能从原始对象确认保活类型，但流事件 DTO 解码失败。小数、指数、字符串或溢出序号也可能在此失败，不能据此确定出错字段。 |
+| `response_payload` | 通知中解码出了 `response` 对象，包括空对象。 |
+| `sequence_missing`、`sequence_null` | `keepalive` 缺序号或序号显式为 `null`。 |
+| `sequence_invalid`、`sequence_mismatch` | `keepalive` 的原始序号或 DTO 序号非法，或两者数值不一致。负号（含 `-0`）不合法。 |
+| `unexpected_sequence` | 另外三种通知出现序号（含 `null`），或 DTO 带有序号。 |
+| `extra_field` | 通过前述检查后仍有多余字段，包括值为 `null` 的字段。 |
+
+只有 SSE `response.failed` 记录 `failed_response_status`。按该事件解码结果，`no_response` 表示没有响应对象（缺省或 `null`），`missing` 表示有对象但缺 `status`，`failed` 表示明确给出字符串 `failed`，`other` 包括显式 `null`、空字符串、其他值或类型。该分类不使用顶层状态、HTTP 状态或网关推断值。旧记录没有此字段时无法补判。新增字段只发固定分类，不含序号、额外键名或任何未知值，不影响重试资格和流的交付。
+
+先按 `attempt` 看每次失败，再对照最终尝试的 `stream_status.response_status`、`end_reason` 和策略结果。对实际交付的 `response.failed`，网关按失败处理。若 `failed_response_status=missing`，宿主可能把同一合成流显示为 `completed`。若 `server_error` 后重试成功，前次失败仍保留，最终尝试可以是 `completed`。单条 WARN、HTTP 200 或 `eof` 都不能说明整次请求的结果。历史流的真实形状无法从旧拦截码推断。上线后等自然复现，再按请求和尝试关联宿主结果。
+
 ## 验证与退役
 
 从维护根运行 `GOWORK=off GOFLAGS=-timeout=20m python3 tools/patchset.py test --target .work/application`。契约使用本地模拟上游、临时 SQLite 和内存 Redis，覆盖保活、前缀期限、配置、首个拦截原因、尝试归属、恢复、停止、耗尽、交付顺序、结算、退款和日志隔离，并运行旧组回归。合成帧可复现旧版提前放行的行为，历史故障的真实帧和供应商后续行为仍未验证。仅当固定上游已覆盖等价的安全边界、策略、计费、诊断及入口回归时，按根维护文档登记替代依据并退役。
