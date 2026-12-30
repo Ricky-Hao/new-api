@@ -18,16 +18,17 @@
 
 ## 前置保活通知
 
-[OpenAI Python SDK 的流事件集合](https://github.com/openai/openai-python/blob/59acf71bc9c45061d41ca8b929d7c36368ed77a9/src/openai/types/responses/response_stream_event.py)未列出通用 JSON 心跳。下表只兼容公开实现中出现的 `data:` 对象。示例均为本地合成数据。
+[OpenAI Python SDK 的流事件集合](https://github.com/openai/openai-python/blob/59acf71bc9c45061d41ca8b929d7c36368ed77a9/src/openai/types/responses/response_stream_event.py)未列出通用 JSON 心跳。下表列出兼容的 `data:` 对象及依据。示例均为本地合成数据。
 
 | 完整对象示例 | 固定版本的实现依据 |
 | --- | --- |
+| `{"type":"keepalive"}` | 服务日志中曾有 `sequence_missing` 拦截。旧日志无法确认有无其他字段。仅接纳只有 `type` 的对象。 |
 | `{"type":"keepalive","sequence_number":3}` | [ccLoad 的 isHeartbeatEventType](https://github.com/caidaoli/ccLoad/blob/69486b24da8316db6b1891c40dc47797b71a0f53/internal/app/proxy_sse_parser.go)、[hypitoken 的 keepalive 注释](https://github.com/hypit-ai/hypitoken/blob/251608a3c924e16ee57c76960c4bdb5befacb8dd/internal/server/codex_oauth_proxy.go)、[CLIProxyAPI 的 keepalivePayload](https://github.com/router-for-me/CLIProxyAPI/blob/ece3f52a4146f2bdf49e28d2d65572668a3f897e/internal/runtime/executor/xai_executor_execute.go) |
 | `{"type":"ping"}` | [Floway 的 PING_KEEP_ALIVE_FRAME](https://github.com/Menci/Floway/blob/4d9aaa6aa20e88b598541e3adfb7fba5ae8eba69/gateway/data-plane/src/pipelines/chat/openai-responses/stages/encode-protocol-response.ts) |
 | `{"type":"response.heartbeat"}` | [opencodex 的 heartbeatFrame](https://github.com/lidge-jun/opencodex/blob/0a8d98933ff5da5621385cee22d6cb01827678c5/src/bridge/sse.ts) |
 | `{"type":"response.ping"}` | [grok 的 responsesKeepaliveFrame](https://github.com/Shen-An/grok/blob/a75801753d0398620ba67a74dfb53d69a1f7f53d/internal/server/server.go) |
 
-只有 `keepalive` 必须带序号，取值为 DTO 的 `int` 可表示的非负十进制整数，拒绝负号、小数、指数、字符串和 `null`。其余三种只能有 `type`。按原始 JSON 校验层级、大小写、键集和 DTO 一致性。额外键即使为 `null` 也会拦截。前缀对象存在重复键（含转义后同名）或嵌套超过 64 层时停止暂存。扫描器仍略过冒号注释与 `event:` 等元数据，不能用它们补全 `data:` 中的类型。
+只有 `keepalive` 可选带 `sequence_number`。提供时，取值须为 DTO 的 `int` 可表示的非负十进制整数，拒绝负号、小数、指数、字符串和 `null`。无序号时，四种保活都只能有 `type`。仅保活后 EOF 不触发重试。`response.failed` 缺少 `response.status` 时仍须有可解析的 `response.error` 对象，并通过其余检查。按原始 JSON 校验层级、大小写、键集和 DTO 一致性。额外键即使为 `null` 也会拦截。前缀对象存在重复键（含转义后同名）或嵌套超过 64 层时停止暂存。扫描器仍略过冒号注释与 `event:` 等元数据，不能用它们补全 `data:` 中的类型。
 
 每条暂存的保活立即发一个 `: PING` 注释，和定时心跳串行写入。原 JSON 同其他帧一起计入窗口，重复通知不续期。留用时按原顺序交付一次，舍弃时只有传输注释可能已发出。写入或刷新失败、失败后再来通知都不能重试。只识别 JSON 数据事件的客户端可能在暂存期间仍超时。传输注释也可能已提交下游 HTTP 200，后续错误须结合流终态判断。
 
@@ -77,7 +78,7 @@
 | --- | --- |
 | `decode_failed` | 能从原始对象确认保活类型，但流事件 DTO 解码失败。小数、指数、字符串或溢出序号也可能在此失败，不能据此确定出错字段。 |
 | `response_payload` | 通知中解码出了 `response` 对象，包括空对象。 |
-| `sequence_missing`、`sequence_null` | `keepalive` 缺序号或序号显式为 `null`。 |
+| `sequence_null` | `keepalive` 的序号显式为 `null`。旧版的 `sequence_missing` 只说明当时缺序号，带额外字段的无序号通知现记为 `extra_field`。 |
 | `sequence_invalid`、`sequence_mismatch` | `keepalive` 的原始序号或 DTO 序号非法，或两者数值不一致。负号（含 `-0`）不合法。 |
 | `unexpected_sequence` | 另外三种通知出现序号（含 `null`），或 DTO 带有序号。 |
 | `extra_field` | 通过前述检查后仍有多余字段，包括值为 `null` 的字段。 |
