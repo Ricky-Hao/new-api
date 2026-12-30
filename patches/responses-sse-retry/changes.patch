@@ -63,7 +63,7 @@ index ed1038e9c65487e26cddc986e227717219e8b50d..e136ec979410821ebebfa9645f1f5c16
  		if newAPIError == nil {
  			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 diff --git a/controller/responses_websocket_test.go b/controller/responses_websocket_test.go
-index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..856c919ef915e55f93d8e3a446f7501c3e7b33b4 100644
+index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..54546c2dba29bb72a0100074df3d556174d54aa6 100644
 --- a/controller/responses_websocket_test.go
 +++ b/controller/responses_websocket_test.go
 @@ -18,15 +18,19 @@ import (
@@ -169,12 +169,13 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..856c919ef915e55f93d8e3a446f7501c
  	userLogs, err := model.GetLogByTokenId(fixture.token.Id)
  	require.NoError(t, err)
  	require.Len(t, userLogs, 1)
-@@ -1637,6 +1665,482 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
+@@ -1637,6 +1665,486 @@ func TestResponsesFailureDiagnosticsAtEOF(t *testing.T) {
  	assert.NotContains(t, userLogs[0].Other, "rate_limit_exceeded")
  }
  
 +func TestResponsesSSERetry(t *testing.T) {
 +	// Synthetic provider frames for the local HTTP upstream.
++	const bare = `{"type":"keepalive"}`
 +	const keepalive = `{"type":"keepalive","sequence_number":0}`
 +	const notices = keepalive + "\n" + `{"type":"ping"}` + "\n" + `{"type":"response.heartbeat"}` + "\n" + `{"type":"response.ping"}`
 +	const invalidPing = `{"type":"ping","private-marker":"Bearer sk-private-marker https://example.invalid/private"}`
@@ -194,6 +195,9 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..856c919ef915e55f93d8e3a446f7501c
 +	}{
 +		{"recover", "true", created + "\n" + progress, unknown, "retry_status_matched", "", 2},
 +		{"keepalive", "true", keepalive, unknown, "retry_status_matched", "", 2},
++		{"bare", "true", bare, `{"type":"response.failed","response":{"error":{"code":"opaque_vendor_fault"}}}`, "retry_status_matched", "", 2},
++		{"bare-output", "true", bare + "\n" + delta, unknown, "", "output_event", 1},
++		{"bare-success", "true", bare + "\n" + delta, completed, "", "", 1},
 +		{"notices", "true", created + "\n" + notices + "\n" + progress, unknown, "retry_status_matched", "", 2},
 +		{"image-config", "true", imageCreated, unknown, "retry_status_matched", "", 2},
 +		{"image-failed", "false", "", `{"type":"response.failed","response":{"status":"failed","image":{"context_compression":"disabled"},"error":{"code":"server_error"}}}`, "retry_status_matched", "", 2},
@@ -346,7 +350,7 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..856c919ef915e55f93d8e3a446f7501c
 +			}
 +			var expected strings.Builder
 +			switch tc.name {
-+			case "keepalive", "explicit":
++			case "keepalive", "explicit", "bare", "bare-output", "bare-success":
 +				expected.WriteString(": PING\n\n")
 +			case "notices", "notice-off", "notice-success", "notice-output":
 +				expected.WriteString(strings.Repeat(": PING\n\n", 4))
@@ -435,7 +439,7 @@ index c27b0aef6f5d771e70c99e93913c8a47a7cd41d8..856c919ef915e55f93d8e3a446f7501c
 +				switch {
 +				case tc.name == "invalid":
 +					assert.Equal(t, "no_response", failure["failed_response_status"])
-+				case tc.name == "mixed-keepalive" && i == 1:
++				case tc.name == "bare" || tc.name == "mixed-keepalive" && i == 1:
 +					assert.Equal(t, "missing", failure["failed_response_status"])
 +				case failure["event"] == "response.failed":
 +					assert.Equal(t, "failed", failure["failed_response_status"])
@@ -758,7 +762,7 @@ index d34ba147d459dfb5ea54ac1c7172a59d63982dfc..cffbd7616ff58465a5be565e2637b990
  	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
  	info.StreamStatus.RequireTerminal()
 diff --git a/relay/channel/openai/relay_responses_billing_test.go b/relay/channel/openai/relay_responses_billing_test.go
-index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad3d87027b 100644
+index cf0f9336459cf8da21b811c66cc6a31f972015a0..3d055822985b1d4e992f6489bcaddd80e75776e4 100644
 --- a/relay/channel/openai/relay_responses_billing_test.go
 +++ b/relay/channel/openai/relay_responses_billing_test.go
 @@ -12,12 +12,14 @@ import (
@@ -806,7 +810,7 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
  	if !strings.Contains(w.Body.String(), w.needle) || w.body == nil {
  		return
  	}
-@@ -221,6 +231,307 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
+@@ -221,6 +231,320 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
  	}
  }
  
@@ -819,6 +823,8 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +	const failed = `data: {"type":"response.failed","response":{"status":"failed"}}` + "\n\n"
 +	// Synthetic SSE, including metadata and comments the scanner skips.
 +	const notice = ": keepalive\r\n\r\nevent: keepalive\r\ndata: " + `{"sequence_number":3,"type":"keepalive"}` + "\r\n\r\n"
++	const bare = `data: {"type":"keepalive"}` + "\n\n"
++	const partial = `data: {"type":"response.output_text.delta","delta":"first"}` + "\n\n"
 +	const ping = `data: {"type":"ping"}` + "\n\n"
 +	const image = `"image":{"context_compression":"enabled"}`
 +	initial := func(fields string) string {
@@ -832,6 +838,7 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +		{"uninitialized", failed, "not_initialized"},
 +		{"cancel-after-failure", failed, "client_cancelled"},
 +		{"scanner-error", failed, "scanner_error"},
++		{"partial-eof", bare + partial, ""},
 +		{"malformed", "data: broken\n\n" + failed, "invalid_json"},
 +		{"frame-limit", strings.Repeat(created, 8) + failed, "frame_limit"},
 +		{"byte-limit", strings.Replace(created, `"status"`, `"id":"`+strings.Repeat("a", 64<<10)+`","status"`, 1) + failed, "byte_limit"},
@@ -852,7 +859,10 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +		{"status-event", beforeFailure(`{"type":"response.waiting","status":"queued"}`), "unknown_event"},
 +		{"duplicate-type", beforeFailure(`{"type":"private","t\u0079pe":"ping"}`), "invalid_envelope"},
 +		{"conflicting-type", beforeFailure(`{"type":"ping","Type":"response.created"}`), "invalid_event_type"},
-+		{"missing-sequence", beforeFailure(`{"type":"keepalive"}`), "invalid_keepalive"},
++		{"bare-only", bare, ""},
++		{"bare-extra", beforeFailure(`{"type":"keepalive","usage":null}`), "invalid_keepalive"},
++		{"bare-wrong-case", beforeFailure(`{"type":"keepalive","Sequence_Number":1}`), "invalid_keepalive"},
++		{"bare-ambiguous", bare + `data: {"type":"response.failed","response":{}}` + "\n\n", "terminal_status"},
 +		{"null-sequence", beforeFailure(`{"type":"keepalive","sequence_number":null}`), "invalid_keepalive"},
 +		{"negative", beforeFailure(`{"type":"keepalive","sequence_number":-1}`), "invalid_keepalive"},
 +		{"negative-zero", beforeFailure(`{"type":"keepalive","sequence_number":-0}`), "invalid_keepalive"},
@@ -932,9 +942,9 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +			switch tc.name {
 +			case "uninitialized":
 +				info.ResponsesSSERetry = nil
-+			case "scanner-error", "cancel-after-failure":
++			case "scanner-error", "partial-eof", "cancel-after-failure":
 +				body := &responsesLifecycleBody{data: strings.NewReader(tc.data), waiting: make(chan struct{}), closed: make(chan struct{})}
-+				if tc.name == "scanner-error" {
++				if tc.name != "cancel-after-failure" {
 +					body.readErr = io.ErrUnexpectedEOF
 +				} else {
 +					go func() {
@@ -955,8 +965,8 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +				assert.Equal(t, tc.block, failures[0].RetryBlockReason)
 +				var kind, issue string
 +				switch tc.name {
-+				case "missing-sequence":
-+					kind, issue = "keepalive", "sequence_missing"
++				case "bare-extra", "bare-wrong-case":
++					kind, issue = "keepalive", "extra_field"
 +				case "null-sequence":
 +					kind, issue = "keepalive", "sequence_null"
 +				case "negative", "negative-zero":
@@ -983,6 +993,13 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
 +				assert.Empty(t, service.RequestPolicy(c).Events())
 +			}
 +			switch tc.name {
++			case "partial-eof":
++				assert.Equal(t, relaycommon.StreamEndReasonScannerErr, info.StreamStatus.EndReason)
++				assert.Equal(t, ": PING\n\nevent: keepalive\n"+bare+"event: response.output_text.delta\n"+partial, writer.Body.String())
++				assert.Empty(t, service.RequestPolicy(c).Events())
++			case "bare-only":
++				assert.Equal(t, ": PING\n\nevent: keepalive\n"+tc.data, writer.Body.String())
++				assert.Empty(t, service.RequestPolicy(c).Events())
 +			case "empty":
 +				assert.True(t, info.StreamStatus.EndedWithoutEvent())
 +			case "heartbeat":
@@ -1116,10 +1133,10 @@ index cf0f9336459cf8da21b811c66cc6a31f972015a0..950f77c8e44fe772b8773c8d2b8e86ad
  	operation_setting.SetToolPriceForTest("priced_fn", 5.0)
 diff --git a/relay/channel/openai/responses_sse_retry.go b/relay/channel/openai/responses_sse_retry.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e773a62a39efa3bcfd4bc17a5e90b511bf759529
+index 0000000000000000000000000000000000000000..7c51ae99ffd61f3e7a666385bd2bba5d455eb00e
 --- /dev/null
 +++ b/relay/channel/openai/responses_sse_retry.go
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,571 @@
 +package openai
 +
 +import (
@@ -1231,7 +1248,11 @@ index 0000000000000000000000000000000000000000..e773a62a39efa3bcfd4bc17a5e90b511
 +		return ""
 +	}
 +	if !present {
-+		return "sequence_missing"
++		// Some providers send only the wire type. Never infer a missing sequence.
++		if len(raw) == 1 && event.SequenceNumber == nil {
++			return ""
++		}
++		return "extra_field"
 +	}
 +	if value == nil {
 +		return "sequence_null"
